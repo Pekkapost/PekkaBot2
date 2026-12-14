@@ -31,6 +31,7 @@ PekkaBot2/
 | Dependency | Version | Purpose |
 |---|---|---|
 | [discord.py](https://github.com/Rapptz/discord.py) | 2.7+ | Discord API wrapper |
+| [emoji](https://github.com/carpedm20/emoji) | 2.14+ | Optional. Converts built-in emoji names like `:fire:` in role menus |
 | Python | 3.11+ | Runtime |
 
 The entry point is [`Connection.py`](Connection.py) at the repo root; library code lives under [`src/`](src/).
@@ -180,7 +181,7 @@ After setting emotes, a menu looks like:
 > *React to get a role. Remove your reaction to drop it.*
 > 🔴 3  🔵 5  📣 12
 
-To change a role's emote, choose **Change a role's emote** in the editor. The popup has a dropdown of this server's emotes, so you don't need to remember names, and a box for pasting a standard emoji like 🔥 (on Windows, **Win + .** opens the emoji picker). Each emote can be used for only one role per menu, and Discord checks it's a real emoji before it's saved. The intro text can include server emotes by name (`:pepehappy:`).
+To change a role's emote, choose **Change a role's emote** in the editor. The popup has a dropdown of this server's emotes, so you don't need to remember names, and a box for any of Discord's built-in emoji: type its name like `:fire:` or paste it like 🔥. Each emote can be used for only one role per menu, and Discord checks it's a real emoji before it's saved. The intro text can include emotes by name the same way (`:pepehappy:`, `:fire:`). If a server emote and a built-in emoji share a name, the server emote wins.
 
 Menus posted by earlier versions of the bot update automatically when the bot starts. Dropdown menus switch to reactions with letter emotes, and any per-role descriptions are removed.
 
@@ -201,7 +202,7 @@ Menus posted by earlier versions of the bot update automatically when the bot st
 - Role menus offer at most 20 roles each (`MAX_MENU_ROLES`, Discord's limit on different reactions per message). Older dropdown menus with more than 20 roles keep their first 20 when converted. Intro text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`). A server emote is stored as about 25 characters, so an emote-heavy intro can still exceed Discord's 4096-character embed limit; such edits are rejected with a message and nothing changes.
 - Reaction changes happen silently: the bot can't reply to a reaction, so if a role can't be given (for example it was moved above the bot's role), nothing happens for the member and the reason is logged to `output.log`.
 - Removing a reaction always removes the role, even if the member got that role some other way.
-- Standard emoji shortcodes like `:fire:` aren't converted. Only this server's emotes are looked up by name. Paste standard emoji directly instead.
+- Built-in emoji names like `:fire:` are converted by the optional `emoji` package. If it isn't installed, the bot logs a warning at startup and built-in emoji have to be pasted instead. Its names mostly match Discord's, but a few differ, and skin-tone variants like `:thumbsup_tone2:` aren't recognised; paste those directly.
 - The emote dropdown lists up to 25 of this server's emotes, alphabetically. With more than that, type the emote's name (`:name:`) in the box instead.
 - The `/rolemenu create`, `/rolemenu edit`, and `/autorole add` menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
 - Auto-roles apply only to members who join *after* the role is added; existing members aren't backfilled. Bot accounts never receive auto-roles.

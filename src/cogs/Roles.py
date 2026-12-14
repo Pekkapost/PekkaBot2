@@ -57,6 +57,13 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+# Optional: maps Discord's built-in emoji names (:fire:) to the emoji itself.
+# Without it the bot still works; built-in emoji just have to be pasted.
+try:
+    import emoji as emoji_lib
+except ImportError:
+    emoji_lib = None
+
 logger = logging.getLogger(__name__)
 
 
@@ -118,7 +125,8 @@ _ELEVATED_PERMISSIONS = discord.Permissions.elevated()
 # Custom emoji markup as Discord renders it: <:name:id> or <a:name:id>.
 _CUSTOM_EMOJI_PATTERN = re.compile(r"<a?:(\w{2,32}):(\d{15,25})>")
 # Existing custom-emoji markup (group 1, left alone) or a :shortcode: (group 2).
-_EMOJI_TOKEN_PATTERN = re.compile(r"(<a?:\w{2,32}:\d{15,25}>)|:(\w{2,32}):")
+# Built-in names can contain + and - (:+1:, :-1:).
+_EMOJI_TOKEN_PATTERN = re.compile(r"(<a?:\w{2,32}:\d{15,25}>)|:([\w+-]{2,32}):")
 
 # Unicode emoji can be written with or without this invisible "emoji style"
 # selector; drop it when comparing so 🙂 and 🙂️ count as the same emote.
@@ -218,13 +226,23 @@ def _sorted_by_position(roles: list[discord.Role]) -> list[discord.Role]:
 
 # ---- emotes ----
 
+def _builtin_emoji(name: str) -> str | None:
+    """Discord's built-in emoji for a shortcode name (`fire` → 🔥), or None."""
+    if emoji_lib is None:
+        return None
+    shortcode = f":{name}:"
+    converted = emoji_lib.emojize(shortcode, language="alias")
+    return converted if converted != shortcode else None
+
+
 def _expand_emoji(text: str, guild: discord.Guild) -> str:
     """
-    Turn `:name:` into this server's custom emote of that name.
+    Turn `:name:` into this server's emote of that name, or a built-in emoji.
 
     Modals don't convert shortcodes the way the chat box does, so without
-    this an admin typing `:pepehappy:` gets the literal text. Exact-case
-    matches win over case-insensitive ones; unknown names and emotes the bot
+    this an admin typing `:pepehappy:` or `:fire:` gets the literal text.
+    Server emotes win (exact case, then case-insensitive), then built-in
+    emoji via the optional `emoji` package. Unknown names and emotes the bot
     can't use are left as typed. Existing `<:name:id>` markup and pasted
     Unicode emoji pass through unchanged.
     """
@@ -237,7 +255,9 @@ def _expand_emoji(text: str, guild: discord.Guild) -> str:
         emote = discord.utils.get(usable, name=name) or next(
             (emote for emote in usable if emote.name.lower() == name.lower()), None
         )
-        return str(emote) if emote else match.group(0)
+        if emote:
+            return str(emote)
+        return _builtin_emoji(name) or match.group(0)
 
     return _EMOJI_TOKEN_PATTERN.sub(replace, text)
 
@@ -280,8 +300,13 @@ def _parse_emote(raw: str, guild: discord.Guild) -> tuple[str | None, str | None
     )
     if looks_like_text or len(text) > 16:
         return None, (
-            f"`{raw.strip()}` isn't a single emote. Paste a standard emoji (like 🔥) or "
-            "type one of this server's emotes by name (like `:pepehappy:`)."
+            f"`{raw.strip()}` isn't a single emote. "
+            + (
+                "Type an emoji's name (like `:fire:`), paste one (like 🔥), or "
+                if emoji_lib is not None
+                else "Paste a standard emoji (like 🔥) or "
+            )
+            + "type one of this server's emotes by name (like `:pepehappy:`)."
         )
     return text, None
 
@@ -840,20 +865,22 @@ class RoleEmoteModal(_AdminModal, title="Change reaction emote"):
             ))
 
         self.typed = discord.ui.TextInput(
-            placeholder="🔥",
+            placeholder=":fire:" if emoji_lib is not None else "🔥",
             default=None if current_custom else self.current,
             required=self.picker is None,
             max_length=64,
         )
+        how = (
+            "Type a name like :fire: or paste an emoji like 🔥."
+            if emoji_lib is not None
+            else "Paste an emoji like 🔥 (Win + . opens the picker on PC)."
+        )
         if self.picker is not None:
-            label_text = "…or a standard emoji"
-            hint = (
-                "Paste an emoji like 🔥 (Win + . opens the picker on PC). "
-                "Leave empty to use the one above."
-            )
+            label_text = "…or any Discord emoji"
+            hint = f"{how} Leave empty to use the one above."
         else:
             label_text = f"Emote for @{role.name}"
-            hint = "Paste an emoji like 🔥 (Win + . opens the picker on PC)."
+            hint = how
         self.add_item(discord.ui.Label(
             text=label_text[:_LABEL_TEXT_LEN],
             description=hint[:_LABEL_HINT_LEN],
@@ -967,6 +994,11 @@ class Roles(commands.Cog):
     def __init__(self, client):
         self.client = client
         self.state = _load_state()
+        if emoji_lib is None:
+            logger.warning(
+                "The emoji package isn't installed; built-in emoji typed as :name: won't be "
+                "converted in role menus. Run: pip install -r config/requirements.txt"
+            )
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """
