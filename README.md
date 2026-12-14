@@ -67,7 +67,10 @@ def get_invite_url():
 ### **3. Discord Developer Portal**
 
 In the [Discord Developer Portal](https://discord.com/developers/applications), under **Bot → Privileged Gateway Intents**:
+- **Server Members Intent** — turn **on**. Auto-roles need it to see members joining; without it the bot refuses to start.
 - **Message Content Intent** — leave **off** for the current slash-only setup. Only enable it later if you add prefix commands that need to read message text.
+
+For role assignment, the bot needs the **Manage Roles** permission, plus **Send Messages** and **Embed Links** in channels where it posts role menus (include these when generating `INVITE_URL`). Its own role must sit **above** every role it hands out in *Server Settings → Roles*.
 
 ### **4. Run**
 
@@ -87,7 +90,8 @@ The bot logs to `output.log` in the launch directory.
 | [config/BotConstants.py](config/BotConstants.py) | Holds the Discord token and exposes `get_token()` / `get_invite_url()`. |
 | [src/cogs/Reminders.py](src/cogs/Reminders.py) | `/reminder` slash command group for recurring weekly reminders. |
 | [src/cogs/Invite.py](src/cogs/Invite.py) | `/invite` slash command that returns the bot's OAuth2 invite link. |
-| [data/](data/) | Auto-created at runtime. Holds `Reminders.json` (reminder schedules) and `UserTimezones.json` (per-user default timezones). |
+| [src/cogs/Roles.py](src/cogs/Roles.py) | `/rolemenu`, `/autorole`, and `/role` command groups, the self-assign role menus, and the on-join listener that applies auto-roles. |
+| [data/](data/) | Auto-created at runtime. Holds `Reminders.json` (reminder schedules), `UserTimezones.json` (per-user default timezones), and `Roles.json` (per-server auto-roles and posted role menus). |
 
 ## 🎀 $\color{#fda2f5}{\textbf{Adding a new cog}}$
 
@@ -142,6 +146,30 @@ where `UNIX` is the event's Unix timestamp. Discord renders that token in each v
 
 > Event starts **in 2 hours**
 
+### **Roles (Manage Roles Permission)**
+
+Self-assign menus via `/rolemenu`, automatic on-join roles via `/autorole`, and moderator removal via `/role`. Permissions can be re-bound in *Server Settings → Integrations → [Your Bot]*.
+
+| Command | Description |
+|---|---|
+| `/rolemenu create [channel] [title] [description]` | Opens a menu where you pick up to 25 roles, then posts an embed with a role selector in `channel`. Any member can use it to give themselves those roles. Delete the posted message to retire it. |
+| `/autorole add` | Opens an embed showing the current auto-roles with a menu to pick more. New members get these roles when they join. |
+| `/autorole remove [role]` | Stop giving this role on join. Members who already have it keep it. |
+| `/autorole list` | Ephemeral embed of this server's auto-roles, flagging any the bot can't currently assign. |
+| `/role take [member] [role]` | Remove a role from a member. |
+
+You can only configure or remove roles below your own highest role (the server owner is exempt), and never `@everyone` or integration-managed roles (bot, booster, subscription). Roles with moderator-level permissions (Administrator, Ban Members, Manage Roles, …) can't be auto-roles or offered in a role menu.
+
+**Sample output**
+
+`/rolemenu create` posts an embed like:
+
+> **Pick your roles**
+> *Pick a role to add it; pick it again to remove it.*
+> `[ Pick a role to add or remove it ▾ ]`
+
+Picking a role you don't have adds it; picking one you already have removes it. The bot confirms the change privately (only you can see it).
+
 ### **Invite**
 
 | Command | Description |
@@ -155,7 +183,12 @@ where `UNIX` is the event's Unix timestamp. Discord renders that token in each v
 - DST behavior depends on the chosen timezone. UTC has no DST. A DST zone (e.g. `America/Los_Angeles`) will skip a reminder scheduled inside the spring-forward gap and rely on `last_fired` to prevent double-fire on fall-back.
 - `last_fired` is keyed by ISO date in the reminder's stored timezone. Changing your `/reminder timezone` *after* a reminder fires today won't affect the dedup, but new reminders use the new zone going forward.
 - Reminder text containing `@everyone`/`@here`/`@role` is rejected unless the creator has **Mention Everyone** in the target channel. Bots can't bypass the creator's own permissions for these mentions.
-- Reminder data is global across every server the bot is in — the bot doesn't yet partition state per-guild.
+- Reminder data is global across every server the bot is in — the bot doesn't yet partition state per-guild. Auto-roles, by contrast, are stored per server.
+- Role menus offer at most 25 roles each (`MAX_MENU_ROLES`, Discord's select-menu limit). To change a menu's roles, delete it and post a new one.
+- The `/rolemenu create` and `/autorole add` setup menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
+- Auto-roles apply only to members who join *after* the role is added; existing members aren't backfilled. Bot accounts never receive auto-roles.
+- In servers with Membership Screening (rules acceptance), auto-roles are held until the new member accepts the rules.
+- If an auto-role or menu role is later moved above the bot's role or given moderator permissions, it's skipped (auto-roles log to `output.log`; `/autorole list` flags it). Deleted roles are removed from auto-roles and menus automatically.
 
 ## 🎀 $\color{#fda2f5}{\textbf{Authors}}$
 

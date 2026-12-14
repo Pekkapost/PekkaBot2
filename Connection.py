@@ -83,12 +83,16 @@ class MyClient(Bot):
 async def main():
     # Custom presence: "Listening to Pekka Bot".
     listening = discord.Activity(type=discord.ActivityType.listening, name="Pekka Bot")
+    # Server Members is a privileged intent: required for join events (auto-roles)
+    # and must also be switched on in the Developer Portal.
+    intents = discord.Intents.default()
+    intents.members = True
     # We currently do not use prefix commands, but we need to set a non-empty
     # prefix to initialize the Bot. when_mentioned makes the dispatcher only
     # look at @mentions, which is inert with no prefix commands registered.
     client = MyClient(
         command_prefix=commands.when_mentioned,
-        intents=discord.Intents.default(),
+        intents=intents,
         case_insensitive=True,
         activity=listening,
         status=discord.Status.online,
@@ -103,6 +107,12 @@ async def main():
                 "Discord rejected the token. Check `TOKEN` in "
                 "config/BotConstants.py — copy a fresh value from "
                 "your application's Bot → Token tab."
+            )
+            return
+        except discord.PrivilegedIntentsRequired:
+            print(
+                "Discord refused the Server Members intent. Enable it under "
+                "your application's Bot → Privileged Gateway Intents tab."
             )
             return
 
