@@ -158,8 +158,8 @@ Reaction role menus via `/rolemenu` and automatic on-join roles via `/autorole`.
 
 | Command | Description |
 |---|---|
-| `/rolemenu create [channel] [title] [description]` | Opens a menu where you pick up to 20 roles, then posts an embed in `channel` with one line per role and a reaction for each. Members react to get a role and remove their reaction to drop it. Each role starts with a letter emote (🇦, 🇧, …), and the editor opens right after so you can set your own emotes and descriptions. |
-| `/rolemenu edit [menu]` | Pick a menu from the suggestions to open its editor: change which roles it offers, set a role's emote and optional description, edit the title and intro text, or delete the menu. Changes, including the reactions, go live immediately. |
+| `/rolemenu create [channel] [title] [intro]` | Opens a menu where you pick up to 20 roles, then posts an embed in `channel` with one line per role and a reaction for each. Members react to get a role and remove their reaction to drop it. Each role starts with a letter emote (🇦, 🇧, …), and the editor opens right after so you can pick your own emotes. `title` defaults to *Pick your roles*; `intro` is optional text shown above the roles. |
+| `/rolemenu edit [menu]` | Pick a menu from the suggestions to open its editor: change which roles it offers, change a role's emote, edit the title and intro text, or delete the menu. Changes, including the reactions, go live immediately. |
 | `/autorole add` | Opens an embed showing the current auto-roles with a menu to pick more. New members get these roles when they join. |
 | `/autorole remove [role]` | Stop giving this role on join. Members who already have it keep it. |
 | `/autorole list` | Ephemeral embed of this server's auto-roles, flagging any the bot can't currently assign. |
@@ -173,16 +173,16 @@ After setting emotes, a menu looks like:
 > **Pick your roles**
 > Choose the colour you want to show up as.
 >
-> 🔴 **@Red** — Red team, scrims on Fridays
-> 🔵 **@Blue** — Blue team, scrims on Saturdays
+> 🔴 **@Red**
+> 🔵 **@Blue**
 > 📣 **@Announcements**
 >
 > *React to get a role. Remove your reaction to drop it.*
 > 🔴 3  🔵 5  📣 12
 
-An emote can be a pasted standard emoji (🔥) or one of this server's emotes, typed by name (`:pepehappy:`). Each emote can be used for only one role per menu, and Discord checks it's a real emoji before it's saved. Descriptions are optional, and they and the intro text can include emotes the same way.
+To change a role's emote, choose **Change a role's emote** in the editor. The popup has a dropdown of this server's emotes, so you don't need to remember names, and a box for pasting a standard emoji like 🔥 (on Windows, **Win + .** opens the emoji picker). Each emote can be used for only one role per menu, and Discord checks it's a real emoji before it's saved. The intro text can include server emotes by name (`:pepehappy:`).
 
-Menus posted by earlier versions of the bot (with a dropdown) convert to reactions automatically when the bot starts: the dropdown is removed and each role gets a letter emote.
+Menus posted by earlier versions of the bot update automatically when the bot starts. Dropdown menus switch to reactions with letter emotes, and any per-role descriptions are removed.
 
 ### **Invite (Administrator)**
 
@@ -198,10 +198,11 @@ Menus posted by earlier versions of the bot (with a dropdown) convert to reactio
 - `last_fired` is keyed by ISO date in the reminder's stored timezone. Changing your `/reminder timezone` *after* a reminder fires today won't affect the dedup, but new reminders use the new zone going forward.
 - Reminder text containing `@everyone`/`@here`/`@role` is rejected unless the creator has **Mention Everyone** in the target channel. Bots can't bypass the creator's own permissions for these mentions.
 - Reminder data is global across every server the bot is in — the bot doesn't yet partition state per-guild. Auto-roles, by contrast, are stored per server.
-- Role menus offer at most 20 roles each (`MAX_MENU_ROLES`, Discord's limit on different reactions per message). Older dropdown menus with more than 20 roles keep their first 20 when converted. Intro text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`) and each role description at 100 (`MAX_ROLE_DESCRIPTION_LEN`). A server emote is stored as about 25 characters, so emote-heavy text can still exceed Discord's 4096-character embed limit; such edits are rejected with a message and nothing changes.
+- Role menus offer at most 20 roles each (`MAX_MENU_ROLES`, Discord's limit on different reactions per message). Older dropdown menus with more than 20 roles keep their first 20 when converted. Intro text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`). A server emote is stored as about 25 characters, so an emote-heavy intro can still exceed Discord's 4096-character embed limit; such edits are rejected with a message and nothing changes.
 - Reaction changes happen silently: the bot can't reply to a reaction, so if a role can't be given (for example it was moved above the bot's role), nothing happens for the member and the reason is logged to `output.log`.
 - Removing a reaction always removes the role, even if the member got that role some other way.
-- Standard emoji shortcodes like `:fire:` aren't converted in emote or description fields. Only this server's emotes are looked up by name. Paste standard emoji directly instead.
+- Standard emoji shortcodes like `:fire:` aren't converted. Only this server's emotes are looked up by name. Paste standard emoji directly instead.
+- The emote dropdown lists up to 25 of this server's emotes, alphabetically. With more than that, type the emote's name (`:name:`) in the box instead.
 - The `/rolemenu create`, `/rolemenu edit`, and `/autorole add` menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
 - Auto-roles apply only to members who join *after* the role is added; existing members aren't backfilled. Bot accounts never receive auto-roles.
 - In servers with Membership Screening (rules acceptance), auto-roles are held until the new member accepts the rules.

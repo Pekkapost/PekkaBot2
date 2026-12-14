@@ -3,23 +3,24 @@ Role assignment cog — reaction role menus and automatic on-join roles.
 
 Slash commands (all Administrator-only, and hidden from everyone else):
   /rolemenu create — post a reaction role menu (admin picks the roles from a menu)
-  /rolemenu edit   — change an existing menu's roles, each role's emote and
-                     description, the title, or the intro text; or delete it
+  /rolemenu edit   — change an existing menu's roles, each role's reaction
+                     emote, the title, or the intro text; or delete it
   /autorole add    — open an embed with a role menu to add on-join roles
   /autorole remove — stop giving a role on join
   /autorole list   — show the server's auto-roles (ephemeral embed)
 
-**Reaction role menus.** Each posted menu is an embed with one line per role,
-`<emote> @Role — optional description`, and the bot reacts with every emote
+**Reaction role menus.** Each posted menu is an embed with one `<emote> @Role`
+line per role, and the bot reacts with every emote
 so members can click them. Reacting gives the role; removing the reaction
 takes it away. Reactions are handled with the raw events, so menus keep
 working across restarts without any message cache. New roles get a default
 letter emote (🇦, 🇧, …) until an admin picks another. Admin edits are saved
 and pushed to the posted message (embed and reactions) immediately.
 
-Menus posted by the earlier dropdown-based version have no `role_emojis`.
-They're converted once the bot connects (`_convert_legacy_menus`) or on first edit:
-the dropdown is removed and default emotes are added.
+Menus saved by earlier versions are brought up to date once the bot
+connects (`_convert_legacy_menus`) or on first edit: dropdown-era menus (no
+`role_emojis`) lose the dropdown and get default emotes, and per-role
+descriptions (`role_descriptions`, since removed) are dropped.
 
 **Safety rules.** Discord only lets an account assign roles strictly below
 its own highest role. The bot enforces the same rule for the *invoker*
@@ -67,10 +68,9 @@ class RoleMenu(TypedDict):
     title: str
     description: str | None
     role_ids: list[int]
-    # Both keyed by str(role_id) because JSON object keys are always strings.
+    # Keyed by str(role_id) because JSON object keys are always strings.
     # Emotes are stored as Discord renders them: "🔥" or "<:name:id>".
     role_emojis: dict[str, str]
-    role_descriptions: dict[str, str]
 
 
 # ---------------------------------------------------------------------------
@@ -88,14 +88,17 @@ MAX_MENU_ROLES = 20
 # cap on values picked in one select menu.
 MAX_PICKED_ROLES = 25
 
-# Typed-input caps. The menu embed holds the intro text plus one
-# "<emote> <@&id> — description" line per role, which normally fits within
-# Discord's 4096 embed-description limit. Expanding `:emote:` shortcodes can
-# grow the stored text past that, so edits are also checked against
-# MAX_EMBED_DESCRIPTION_LEN at save time (see `_menu_text_problem`).
+# The menu embed holds the intro text plus one "<emote> <@&id>" line per
+# role, which fits within Discord's 4096 embed-description limit. Expanding
+# `:emote:` shortcodes in the intro can grow it past that, so edits are also
+# checked against MAX_EMBED_DESCRIPTION_LEN at save time (see
+# `_menu_text_problem`).
 MAX_MENU_INTRO_LEN = 750
-MAX_ROLE_DESCRIPTION_LEN = 100
 MAX_EMBED_DESCRIPTION_LEN = 4096
+
+# Discord's caps on modal Label text and its hint line.
+_LABEL_TEXT_LEN = 45
+_LABEL_HINT_LEN = 100
 
 DEFAULT_MENU_TITLE = "Pick your roles"
 MENU_FOOTER = "React to get a role. Remove your reaction to drop it."
@@ -244,13 +247,6 @@ def _collapse_emoji(text: str | None) -> str | None:
     return _CUSTOM_EMOJI_PATTERN.sub(r":\1:", text) if text else text
 
 
-def _plain_text(text: str | None) -> str | None:
-    """Strip custom-emote markup, which select options would show as raw text."""
-    if not text:
-        return None
-    return " ".join(_CUSTOM_EMOJI_PATTERN.sub("", text).split())[:100] or None
-
-
 def _emoji_key(emoji: str | discord.PartialEmoji | discord.Emoji) -> str:
     """Identity for comparing emotes: a custom emote's id, or the normalised Unicode."""
     if isinstance(emoji, str):
@@ -297,6 +293,11 @@ def _menu_roles(menu: RoleMenu, guild: discord.Guild) -> list[discord.Role]:
     return [role for role in map(guild.get_role, menu["role_ids"]) if _is_usable(role)]
 
 
+def _needs_upgrade(menu: dict) -> bool:
+    """True for menus saved by earlier versions (dropdown-era or with role descriptions)."""
+    return "role_emojis" not in menu or "role_descriptions" in menu
+
+
 def _fill_default_emojis(menu: RoleMenu) -> None:
     """Give every role without an emote the first unused default letter."""
     used = {_emoji_key(emoji) for emoji in menu["role_emojis"].values()}
@@ -307,15 +308,13 @@ def _fill_default_emojis(menu: RoleMenu) -> None:
 
 
 def _menu_embed(menu: RoleMenu, roles: list[discord.Role]) -> discord.Embed:
-    """The public embed: title, optional intro, then `<emote> @Role — description` lines."""
+    """The public embed: title, optional intro, then one `<emote> @Role` line per role."""
     lines = []
     if menu["description"]:
         lines += [menu["description"], ""]
     for role in roles:
         emoji = menu["role_emojis"].get(str(role.id))
-        line = f"{emoji} {role.mention}" if emoji else role.mention
-        role_description = menu["role_descriptions"].get(str(role.id))
-        lines.append(f"{line} — {role_description}" if role_description else line)
+        lines.append(f"{emoji} {role.mention}" if emoji else role.mention)
     embed = discord.Embed(
         title=menu["title"], description="\n".join(lines) or None, colour=EMBED_COLOUR
     )
@@ -331,7 +330,7 @@ def _menu_text_problem(menu: RoleMenu, guild: discord.Guild) -> str | None:
     return (
         f"That would make the menu {length} characters long, over Discord's "
         f"{MAX_EMBED_DESCRIPTION_LEN} limit (each custom emote counts as about 25). "
-        "Shorten the intro text or some role descriptions. Nothing changed."
+        "Shorten the intro text. Nothing changed."
     )
 
 
@@ -401,8 +400,9 @@ def _load_state() -> dict:
     Read the persisted role config. Missing file → empty state. Corrupt
     file → quarantined to Roles.json.bad-<timestamp> and started fresh.
 
-    `role_emojis` is deliberately *not* backfilled: its absence marks a menu
-    from the dropdown-based version, which `Roles._upgrade_menu` converts.
+    Old menu fields are deliberately left as-is: a missing `role_emojis` or a
+    leftover `role_descriptions` marks a menu that `Roles._upgrade_menu`
+    still needs to update on Discord, not just on disk.
     """
     if not os.path.exists(DATA_PATH):
         return _empty_state()
@@ -424,8 +424,6 @@ def _load_state() -> dict:
         return _empty_state()
     data.setdefault("auto_roles", {})
     data.setdefault("menus", {})
-    for menu in data["menus"].values():
-        menu.setdefault("role_descriptions", {})
     return data
 
 
@@ -542,7 +540,6 @@ class RoleMenuSetupView(_AdminMenuView):
             "description": self.description,
             "role_ids": [role.id for role in allowed],
             "role_emojis": {},
-            "role_descriptions": {},
         }
         _fill_default_emojis(menu)
         problem = _menu_text_problem(menu, interaction.guild)
@@ -566,8 +563,8 @@ class RoleMenuSetupView(_AdminMenuView):
         except discord.HTTPException as e:
             reaction_note = f"Couldn't add every reaction: {e}."
         note = (
-            f"Posted in {self.channel.mention} with letter emotes. Use **Set a role's emote** "
-            "below to pick your own emotes and add descriptions."
+            f"Posted in {self.channel.mention} with letter emotes. Use **Change a role's "
+            "emote** below to pick your own."
         )
         await RoleMenuEditorView.show(
             self.cog,
@@ -607,16 +604,12 @@ class RoleMenuEditorView(_AdminMenuView):
         self.add_item(self.roles_select)
 
         self.line_select = discord.ui.Select(
-            placeholder="Set a role's emote or description",
+            placeholder="Change a role's emote",
             options=[
                 discord.SelectOption(
                     label=role.name,
                     value=str(role.id),
                     emoji=menu["role_emojis"].get(str(role.id)),
-                    description=(
-                        _plain_text(menu["role_descriptions"].get(str(role.id)))
-                        or "No description"
-                    ),
                 )
                 for role in current
             ] or [discord.SelectOption(label="No roles", value="0")],
@@ -737,7 +730,6 @@ class RoleMenuEditorView(_AdminMenuView):
         menu["role_ids"] = final_ids
         for role_id in removed:
             menu["role_emojis"].pop(str(role_id), None)
-            menu["role_descriptions"].pop(str(role_id), None)
         _fill_default_emojis(menu)
         lines = []
         if allowed_new:
@@ -755,7 +747,7 @@ class RoleMenuEditorView(_AdminMenuView):
             )
             self.stop()
             return
-        await interaction.response.send_modal(RoleLineModal(self, role))
+        await interaction.response.send_modal(RoleEmoteModal(self, role, interaction.guild))
 
     async def _on_text(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(MenuTextModal(self))
@@ -793,29 +785,93 @@ class _AdminModal(discord.ui.Modal):
         await _report_component_error(interaction, error, detailed=True)
 
 
-class RoleLineModal(_AdminModal, title="Role menu line"):
-    """Modal for one role's reaction emote and optional description."""
+class RoleEmoteModal(_AdminModal, title="Change reaction emote"):
+    """
+    Modal for one role's reaction emote.
 
-    def __init__(self, editor: RoleMenuEditorView, role: discord.Role):
+    Offers a dropdown of this server's emotes (no need to remember names)
+    plus a box for a pasted standard emoji. Servers without usable emotes
+    just get the box.
+    """
+
+    def __init__(self, editor: RoleMenuEditorView, role: discord.Role, guild: discord.Guild):
         super().__init__(timeout=ADMIN_MENU_TIMEOUT_SECONDS)
         self.editor = editor
         self.role = role
-        menu = editor.menu
-        self.emote = discord.ui.TextInput(
-            label=f"Emote for {role.name}"[:45],
-            placeholder="Paste an emoji (🔥) or type a server emote (:pepehappy:)",
-            default=_collapse_emoji(menu["role_emojis"].get(str(role.id))),
+        self.current = editor.menu["role_emojis"].get(str(role.id))
+        current_custom = _CUSTOM_EMOJI_PATTERN.fullmatch(self.current or "")
+
+        emotes = sorted(
+            (emote for emote in guild.emojis if emote.is_usable()),
+            key=lambda emote: emote.name.lower(),
+        )
+        shown = emotes[:MAX_PICKED_ROLES]
+        if current_custom and all(str(emote) != self.current for emote in shown):
+            # Keep the role's current emote visible even past the first 25.
+            selected = [emote for emote in emotes if str(emote) == self.current]
+            shown = (selected + shown)[:MAX_PICKED_ROLES]
+
+        self.picker: discord.ui.Select | None = None
+        if shown:
+            self.picker = discord.ui.Select(
+                placeholder="Choose a server emote",
+                min_values=0,
+                max_values=1,
+                required=False,
+                options=[
+                    discord.SelectOption(
+                        label=emote.name,
+                        value=str(emote),
+                        emoji=str(emote),
+                        default=str(emote) == self.current,
+                    )
+                    for emote in shown
+                ],
+            )
+            more = (
+                f" Showing {len(shown)} of {len(emotes)}; type :name: below for others."
+                if len(emotes) > len(shown)
+                else ""
+            )
+            self.add_item(discord.ui.Label(
+                text=f"Server emote for @{role.name}"[:_LABEL_TEXT_LEN],
+                description=("Pick one of this server's emotes." + more)[:_LABEL_HINT_LEN],
+                component=self.picker,
+            ))
+
+        self.typed = discord.ui.TextInput(
+            placeholder="🔥",
+            default=None if current_custom else self.current,
+            required=self.picker is None,
             max_length=64,
         )
-        self.text = discord.ui.TextInput(
-            label="Description (optional)",
-            placeholder="Shown after the role. :emote: names work. Empty removes it.",
-            default=_collapse_emoji(menu["role_descriptions"].get(str(role.id))),
-            required=False,
-            max_length=MAX_ROLE_DESCRIPTION_LEN,
-        )
-        self.add_item(self.emote)
-        self.add_item(self.text)
+        if self.picker is not None:
+            label_text = "…or a standard emoji"
+            hint = (
+                "Paste an emoji like 🔥 (Win + . opens the picker on PC). "
+                "Leave empty to use the one above."
+            )
+        else:
+            label_text = f"Emote for @{role.name}"
+            hint = "Paste an emoji like 🔥 (Win + . opens the picker on PC)."
+        self.add_item(discord.ui.Label(
+            text=label_text[:_LABEL_TEXT_LEN],
+            description=hint[:_LABEL_HINT_LEN],
+            component=self.typed,
+        ))
+
+    def _chosen(self) -> str | None:
+        """
+        The emote the admin meant: an edited text box wins, then the dropdown.
+
+        The box is pre-filled with the current standard emoji, so it only
+        counts as a choice when changed or when nothing was picked above.
+        """
+        typed = self.typed.value.strip()
+        picked = self.picker.values[0] if self.picker is not None and self.picker.values else None
+        if typed and typed != _collapse_emoji(self.current):
+            return typed
+        return picked or typed or None
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         editor = self.editor
@@ -825,8 +881,19 @@ class RoleLineModal(_AdminModal, title="Role menu line"):
         guild = interaction.guild
         menu = copy.deepcopy(editor.menu)
         role_key = str(self.role.id)
-        emote, problem = _parse_emote(self.emote.value, guild)
-        if emote and emote != menu["role_emojis"].get(role_key):
+        chosen = self._chosen()
+        if chosen is None:
+            emote, problem = None, "Choose a server emote or paste an emoji."
+        else:
+            emote, problem = _parse_emote(chosen, guild)
+        if emote is not None and emote == self.current:
+            editor.stop()
+            await RoleMenuEditorView.show(
+                editor.cog, interaction, editor.origin, editor.message_id,
+                f"{self.role.mention} already uses {emote}. Nothing changed.",
+            )
+            return
+        if emote is not None:
             clash = next(
                 (
                     guild.get_role(int(other_id))
@@ -848,12 +915,7 @@ class RoleLineModal(_AdminModal, title="Role menu line"):
             )
             return
         menu["role_emojis"][role_key] = emote
-        value = _expand_emoji(self.text.value.strip(), guild)
-        if value:
-            menu["role_descriptions"][role_key] = value
-        else:
-            menu["role_descriptions"].pop(role_key, None)
-        await editor.apply(interaction, f"Updated the line for {self.role.mention}.", menu)
+        await editor.apply(interaction, f"{self.role.mention} now uses {emote}.", menu)
 
 
 class MenuTextModal(_AdminModal, title="Edit role menu"):
@@ -863,17 +925,25 @@ class MenuTextModal(_AdminModal, title="Edit role menu"):
         super().__init__(timeout=ADMIN_MENU_TIMEOUT_SECONDS)
         self.editor = editor
         self.title_input = discord.ui.TextInput(
-            label="Title", default=editor.menu["title"], max_length=256
+            default=editor.menu["title"], placeholder=DEFAULT_MENU_TITLE, max_length=256
         )
         self.intro_input = discord.ui.TextInput(
-            label="Intro text (optional; :emote: names work)",
             style=discord.TextStyle.paragraph,
             default=_collapse_emoji(editor.menu["description"]),
+            placeholder="React below to pick your roles!",
             required=False,
             max_length=MAX_MENU_INTRO_LEN,
         )
-        self.add_item(self.title_input)
-        self.add_item(self.intro_input)
+        self.add_item(discord.ui.Label(
+            text="Title",
+            description="The bold heading at the top of the menu.",
+            component=self.title_input,
+        ))
+        self.add_item(discord.ui.Label(
+            text="Intro text (optional)",
+            description="Shown above the roles. Server emotes like :pepehappy: work.",
+            component=self.intro_input,
+        ))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if str(self.editor.message_id) not in self.editor.cog.state["menus"]:
@@ -928,16 +998,16 @@ class Roles(commands.Cog):
 
     @rolemenu_group.command(name="create", description="Post a reaction role menu.")
     @app_commands.describe(
-        channel="Where to post the menu",
-        title="Embed title shown above the menu",
-        description="Intro text shown above the role list",
+        channel="Channel to post the menu in",
+        title=f"Bold heading at the top (default: {DEFAULT_MENU_TITLE})",
+        intro="Optional text above the roles. Server emotes like :pepehappy: work.",
     )
     async def rolemenu_create(
         self,
         interaction: discord.Interaction,
         channel: discord.TextChannel,
         title: app_commands.Range[str, 1, 256] = DEFAULT_MENU_TITLE,
-        description: app_commands.Range[str, 1, MAX_MENU_INTRO_LEN] | None = None,
+        intro: app_commands.Range[str, 1, MAX_MENU_INTRO_LEN] | None = None,
     ) -> None:
         """Check channel access, then open the admin menu for choosing the roles."""
         if not channel.permissions_for(interaction.user).send_messages:
@@ -966,8 +1036,8 @@ class Roles(commands.Cog):
             title="New role menu",
             description=(
                 f"Choose up to {MAX_MENU_ROLES} roles members in {channel.mention} can give "
-                "themselves by reacting. The menu is posted as soon as you pick; you can "
-                "set each role's emote and description right after."
+                "themselves by reacting. The menu is posted as soon as you pick, with letter "
+                "emotes you can change right after."
             ),
             colour=EMBED_COLOUR,
         )
@@ -978,7 +1048,7 @@ class Roles(commands.Cog):
                 interaction,
                 channel,
                 title,
-                _expand_emoji(description, interaction.guild) if description else None,
+                _expand_emoji(intro, interaction.guild) if intro else None,
             ),
             ephemeral=True,
         )
@@ -993,14 +1063,18 @@ class Roles(commands.Cog):
                 "No role menu found — pick one from the suggestions.", ephemeral=True
             )
             return
-        if "role_emojis" not in record:
+        if _needs_upgrade(record):
             # Converting a dropdown menu adds reactions, which can take a while.
             await interaction.response.defer(ephemeral=True, thinking=True)
+            note = (
+                "Converted this menu from a dropdown to reactions with letter emotes."
+                if "role_emojis" not in record
+                else "Removed the old role descriptions from this menu."
+            )
             problem = await self._upgrade_menu(interaction.guild, int(menu))
             if str(menu) not in self.state["menus"]:
                 await interaction.edit_original_response(content=problem)
                 return
-            note = "Converted this menu from a dropdown to reactions with letter emotes."
             await RoleMenuEditorView.show(
                 self, interaction, interaction, int(menu), "\n".join(filter(None, [note, problem]))
             )
@@ -1115,7 +1189,7 @@ class Roles(commands.Cog):
             if menu["guild_id"] == role.guild.id and role.id in menu["role_ids"]:
                 menu["role_ids"].remove(role.id)
                 menu.get("role_emojis", {}).pop(str(role.id), None)
-                menu["role_descriptions"].pop(str(role.id), None)
+                menu.get("role_descriptions", {}).pop(str(role.id), None)
                 changed = True
         if changed:
             _save_state(self.state)
@@ -1287,24 +1361,31 @@ class Roles(commands.Cog):
 
     async def _upgrade_menu(self, guild: discord.Guild, message_id: int) -> str | None:
         """
-        Convert a dropdown-era menu to reactions: default emotes, no dropdown.
+        Bring a menu saved by an earlier version up to date, on disk and on Discord.
 
-        Returns a user-facing problem string, if any. A no-op for current menus.
+        Dropdown-era menus get default emotes and lose the dropdown; leftover
+        per-role descriptions are dropped from the record and the posted
+        embed. Returns a user-facing problem string, if any. A no-op for
+        current menus.
         """
         menu = self.state["menus"][str(message_id)]
-        if "role_emojis" in menu:
+        if not _needs_upgrade(menu):
             return None
-        problem = await self._backfill_menu_text(guild, message_id)
-        if problem:
-            return problem
-        # Dropdown menus allowed 25 roles; reactions allow 20.
-        dropped = menu["role_ids"][MAX_MENU_ROLES:]
-        menu["role_ids"] = menu["role_ids"][:MAX_MENU_ROLES]
-        for role_id in dropped:
-            menu["role_descriptions"].pop(str(role_id), None)
-        menu["role_emojis"] = {}
-        _fill_default_emojis(menu)
+        dropdown_era = "role_emojis" not in menu
+        dropped: list[int] = []
+        if dropdown_era:
+            problem = await self._backfill_menu_text(guild, message_id)
+            if problem:
+                return problem
+            # Dropdown menus allowed 25 roles; reactions allow 20.
+            dropped = menu["role_ids"][MAX_MENU_ROLES:]
+            menu["role_ids"] = menu["role_ids"][:MAX_MENU_ROLES]
+            menu["role_emojis"] = {}
+            _fill_default_emojis(menu)
+        had_descriptions = bool(menu.pop("role_descriptions", None))
         _save_state(self.state)
+        if not (dropdown_era or had_descriptions):
+            return None
         problem = await self._push_menu_update(guild, message_id)
         if dropped:
             problem = "\n".join(filter(None, [
@@ -1315,9 +1396,9 @@ class Roles(commands.Cog):
         return problem
 
     async def _convert_legacy_menus(self) -> None:
-        """Convert every dropdown-era menu; runs once the gateway is ready."""
+        """Update every menu saved by an earlier version; runs once the gateway is ready."""
         for message_id, menu in list(self.state["menus"].items()):
-            if "role_emojis" in menu:
+            if not _needs_upgrade(menu):
                 continue
             guild = self.client.get_guild(menu["guild_id"])
             if guild is None:
@@ -1331,7 +1412,7 @@ class Roles(commands.Cog):
             if problem:
                 logger.warning("Converted role menu %s with issues: %s", message_id, problem)
             else:
-                logger.info("Converted role menu %s to reactions", message_id)
+                logger.info("Updated role menu %s to the current format", message_id)
 
     async def _try_reaction(
         self,
