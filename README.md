@@ -182,6 +182,8 @@ You can only configure roles below your own highest role (the server owner is ex
 
 Role descriptions also appear under each option in the dropdown.
 
+Descriptions and intro text can include emotes. Type a server emote by name (`:pepehappy:`) and the bot converts it when you save; paste standard emoji (🔥) directly. In the dropdown, a description's first server emote becomes that option's icon, because Discord can't show server emotes inside option text.
+
 Picking a role you don't have adds it; picking one you already have removes it. The bot confirms the change privately (only you can see it).
 
 ### **Invite (Administrator)**
@@ -198,7 +200,8 @@ Picking a role you don't have adds it; picking one you already have removes it. 
 - `last_fired` is keyed by ISO date in the reminder's stored timezone. Changing your `/reminder timezone` *after* a reminder fires today won't affect the dedup, but new reminders use the new zone going forward.
 - Reminder text containing `@everyone`/`@here`/`@role` is rejected unless the creator has **Mention Everyone** in the target channel. Bots can't bypass the creator's own permissions for these mentions.
 - Reminder data is global across every server the bot is in — the bot doesn't yet partition state per-guild. Auto-roles, by contrast, are stored per server.
-- Role menus offer at most 25 roles each (`MAX_MENU_ROLES`, Discord's select-menu limit). Intro text is capped at 750 characters (`MAX_MENU_INTRO_LEN`) and each role description at 100 (`MAX_ROLE_DESCRIPTION_LEN`) so the embed stays within Discord's size limit.
+- Role menus offer at most 25 roles each (`MAX_MENU_ROLES`, Discord's select-menu limit). Intro text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`) and each role description at 100 (`MAX_ROLE_DESCRIPTION_LEN`). A server emote is stored as about 25 characters, so emote-heavy text can still exceed Discord's 4096-character embed limit; such edits are rejected with a message and nothing changes.
+- Standard emoji shortcodes like `:fire:` aren't converted in role menu text. Only this server's emotes are looked up by name. Paste standard emoji directly instead.
 - The `/rolemenu create`, `/rolemenu edit`, and `/autorole add` menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
 - Auto-roles apply only to members who join *after* the role is added; existing members aren't backfilled. Bot accounts never receive auto-roles.
 - In servers with Membership Screening (rules acceptance), auto-roles are held until the new member accepts the rules.

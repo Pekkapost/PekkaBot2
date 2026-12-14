@@ -41,9 +41,11 @@ Writes are atomic (write-tmp + rename) and loads tolerate corrupted files by
 quarantining them and starting fresh.
 """
 
+import copy
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import TypedDict
 
@@ -82,11 +84,20 @@ SELF_ROLE_SELECT_ID = "pekkabot:rolemenu"
 # Discord caps a select menu at 25 options / 25 picked values.
 MAX_MENU_ROLES = 25
 
-# Embed descriptions cap at 4096 chars. The menu embed holds the intro text
-# plus one "<@&id> — description" line per role: 750 + 25 × ~130 ≈ 4000.
+# Typed-input caps. The menu embed holds the intro text plus one
+# "<@&id> — description" line per role: 750 + 25 × ~130 ≈ 4000, just under
+# Discord's 4096 embed-description limit. Expanding `:emote:` shortcodes can
+# grow the stored text past that, so edits are also checked against
+# MAX_EMBED_DESCRIPTION_LEN at save time (see `_menu_text_problem`).
 # 100 is also Discord's limit for a select option's description.
 MAX_MENU_INTRO_LEN = 750
 MAX_ROLE_DESCRIPTION_LEN = 100
+MAX_EMBED_DESCRIPTION_LEN = 4096
+
+# Custom emoji markup as Discord renders it: <:name:id> or <a:name:id>.
+_CUSTOM_EMOJI_PATTERN = re.compile(r"<a?:(\w{2,32}):(\d{15,25})>")
+# Existing custom-emoji markup (group 1, left alone) or a :shortcode: (group 2).
+_EMOJI_TOKEN_PATTERN = re.compile(r"(<a?:\w{2,32}:\d{15,25}>)|:(\w{2,32}):")
 
 DEFAULT_MENU_TITLE = "Pick your roles"
 MENU_FOOTER = "Pick a role to add it; pick it again to remove it."
@@ -206,6 +217,65 @@ def _menu_embed(menu: RoleMenu, roles: list[discord.Role]) -> discord.Embed:
     return embed
 
 
+def _expand_emoji(text: str, guild: discord.Guild) -> str:
+    """
+    Turn `:name:` into this server's custom emote of that name.
+
+    Modals don't convert shortcodes the way the chat box does, so without
+    this an admin typing `:pepehappy:` gets the literal text. Exact-case
+    matches win over case-insensitive ones; unknown names and emotes the bot
+    can't use are left as typed. Existing `<:name:id>` markup and pasted
+    Unicode emoji pass through unchanged.
+    """
+    usable = [emote for emote in guild.emojis if emote.is_usable()]
+
+    def replace(match: re.Match) -> str:
+        if match.group(1):
+            return match.group(1)
+        name = match.group(2)
+        emote = discord.utils.get(usable, name=name) or next(
+            (emote for emote in usable if emote.name.lower() == name.lower()), None
+        )
+        return str(emote) if emote else match.group(0)
+
+    return _EMOJI_TOKEN_PATTERN.sub(replace, text)
+
+
+def _collapse_emoji(text: str | None) -> str | None:
+    """Inverse of `_expand_emoji` for pre-filling modals: `<:name:id>` → `:name:`."""
+    return _CUSTOM_EMOJI_PATTERN.sub(r":\1:", text) if text else text
+
+
+def _option_parts(
+    text: str | None, fallback: str | None = None
+) -> tuple[str | None, discord.PartialEmoji | None]:
+    """
+    Split a description into (option description, option emoji) for a dropdown.
+
+    Select option descriptions show custom-emote markup as raw text, so it's
+    stripped out and the first custom emote becomes the option's icon
+    instead. Unicode emoji render fine and stay inline.
+    """
+    if not text:
+        return fallback, None
+    first = _CUSTOM_EMOJI_PATTERN.search(text)
+    emoji = discord.PartialEmoji.from_str(first.group(0)) if first else None
+    plain = " ".join(_CUSTOM_EMOJI_PATTERN.sub("", text).split())[:100]
+    return plain or (None if emoji else fallback), emoji
+
+
+def _menu_text_problem(menu: RoleMenu, guild: discord.Guild) -> str | None:
+    """Explain why `menu` won't fit in one embed, or None if it does."""
+    length = len(_menu_embed(menu, _menu_roles(menu, guild)).description or "")
+    if length <= MAX_EMBED_DESCRIPTION_LEN:
+        return None
+    return (
+        f"That would make the menu {length} characters long, over Discord's "
+        f"{MAX_EMBED_DESCRIPTION_LEN} limit (each custom emote counts as about 25). "
+        "Shorten the intro text or some role descriptions. Nothing changed."
+    )
+
+
 async def _report_component_error(
     interaction: discord.Interaction, error: Exception, detailed: bool
 ) -> None:
@@ -314,9 +384,11 @@ class SelfRoleMenuView(discord.ui.View):
                 discord.SelectOption(
                     label=role.name,
                     value=str(role.id),
-                    description=role_descriptions.get(str(role.id)) or None,
+                    description=description,
+                    emoji=emoji,
                 )
                 for role in roles
+                for description, emoji in [_option_parts(role_descriptions.get(str(role.id)))]
             ],
         )
         self.select.callback = self._on_select
@@ -437,6 +509,10 @@ class RoleMenuSetupView(_AdminMenuView):
             "role_ids": [role.id for role in allowed],
             "role_descriptions": {},
         }
+        problem = _menu_text_problem(menu, interaction.guild)
+        if problem:
+            await interaction.response.edit_message(content=problem, view=self)
+            return
         try:
             message = await self.channel.send(
                 embed=_menu_embed(menu, allowed), view=SelfRoleMenuView(self.cog, allowed)
@@ -493,11 +569,12 @@ class RoleMenuEditorView(_AdminMenuView):
             placeholder="Describe a role",
             options=[
                 discord.SelectOption(
-                    label=role.name,
-                    value=str(role.id),
-                    description=menu["role_descriptions"].get(str(role.id)) or "No description",
+                    label=role.name, value=str(role.id), description=description, emoji=emoji
                 )
                 for role in current
+                for description, emoji in [
+                    _option_parts(menu["role_descriptions"].get(str(role.id)), "No description")
+                ]
             ] or [discord.SelectOption(label="No roles", value="0")],
             disabled=not current,
             row=1,
@@ -557,8 +634,23 @@ class RoleMenuEditorView(_AdminMenuView):
             del kwargs["content"]
             await interaction.response.send_message(ephemeral=True, **kwargs)
 
-    async def apply(self, interaction: discord.Interaction, note: str) -> None:
-        """Save state, push the posted menu, and re-render the editor with `note`."""
+    async def apply(
+        self, interaction: discord.Interaction, note: str, updated: RoleMenu
+    ) -> None:
+        """
+        Commit `updated` (an edited copy of the menu), push it, and re-render the editor.
+
+        Rejects the change, leaving saved state untouched, if the result
+        wouldn't fit in one embed.
+        """
+        problem = _menu_text_problem(updated, interaction.guild)
+        if problem:
+            self.stop()
+            await RoleMenuEditorView.show(
+                self.cog, interaction, self.origin, self.message_id, problem
+            )
+            return
+        self.cog.state["menus"][str(self.message_id)] = updated
         _save_state(self.cog.state)
         problem = await self.cog._push_menu_update(interaction.guild, self.message_id)
         self.stop()
@@ -578,7 +670,7 @@ class RoleMenuEditorView(_AdminMenuView):
 
     async def _on_roles(self, interaction: discord.Interaction) -> None:
         """Replace the menu's role set; only newly added roles are re-validated."""
-        menu = self.menu
+        menu = copy.deepcopy(self.menu)
         current_ids = set(menu["role_ids"])
         picked = self.roles_select.values
         new_roles = [role for role in picked if role.id not in current_ids]
@@ -604,7 +696,7 @@ class RoleMenuEditorView(_AdminMenuView):
         if removed:
             lines.append(f"Removed {len(removed)} role(s).")
         lines += rejected
-        await self.apply(interaction, "\n".join(lines) or "No changes.")
+        await self.apply(interaction, "\n".join(lines) or "No changes.", menu)
 
     async def _on_describe(self, interaction: discord.Interaction) -> None:
         role = interaction.guild.get_role(int(self.describe_select.values[0]))
@@ -661,8 +753,8 @@ class RoleDescriptionModal(_AdminModal, title="Describe role"):
         self.role = role
         self.text = discord.ui.TextInput(
             label=f"Description for {role.name}"[:45],
-            placeholder="Shown next to the role. Leave empty to remove.",
-            default=editor.menu["role_descriptions"].get(str(role.id)),
+            placeholder="Shown next to the role. :emote: names work. Empty removes it.",
+            default=_collapse_emoji(editor.menu["role_descriptions"].get(str(role.id))),
             required=False,
             max_length=MAX_ROLE_DESCRIPTION_LEN,
         )
@@ -672,15 +764,16 @@ class RoleDescriptionModal(_AdminModal, title="Describe role"):
         if str(self.editor.message_id) not in self.editor.cog.state["menus"]:
             await interaction.response.send_message("That menu was deleted.", ephemeral=True)
             return
-        descriptions = self.editor.menu["role_descriptions"]
-        value = self.text.value.strip()
+        menu = copy.deepcopy(self.editor.menu)
+        descriptions = menu["role_descriptions"]
+        value = _expand_emoji(self.text.value.strip(), interaction.guild)
         if value:
             descriptions[str(self.role.id)] = value
             note = f"Updated the description for {self.role.mention}."
         else:
             descriptions.pop(str(self.role.id), None)
             note = f"Cleared the description for {self.role.mention}."
-        await self.editor.apply(interaction, note)
+        await self.editor.apply(interaction, note, menu)
 
 
 class MenuTextModal(_AdminModal, title="Edit role menu"):
@@ -693,9 +786,9 @@ class MenuTextModal(_AdminModal, title="Edit role menu"):
             label="Title", default=editor.menu["title"], max_length=256
         )
         self.intro_input = discord.ui.TextInput(
-            label="Intro text (optional)",
+            label="Intro text (optional; :emote: names work)",
             style=discord.TextStyle.paragraph,
-            default=editor.menu["description"],
+            default=_collapse_emoji(editor.menu["description"]),
             required=False,
             max_length=MAX_MENU_INTRO_LEN,
         )
@@ -706,10 +799,12 @@ class MenuTextModal(_AdminModal, title="Edit role menu"):
         if str(self.editor.message_id) not in self.editor.cog.state["menus"]:
             await interaction.response.send_message("That menu was deleted.", ephemeral=True)
             return
-        menu = self.editor.menu
+        menu = copy.deepcopy(self.editor.menu)
         menu["title"] = self.title_input.value.strip() or DEFAULT_MENU_TITLE
-        menu["description"] = self.intro_input.value.strip() or None
-        await self.editor.apply(interaction, "Updated the title and intro text.")
+        menu["description"] = (
+            _expand_emoji(self.intro_input.value.strip(), interaction.guild) or None
+        )
+        await self.editor.apply(interaction, "Updated the title and intro text.", menu)
 
 
 # ---------------------------------------------------------------------------
@@ -794,7 +889,13 @@ class Roles(commands.Cog):
         )
         await interaction.response.send_message(
             embed=setup_embed,
-            view=RoleMenuSetupView(self, interaction, channel, title, description),
+            view=RoleMenuSetupView(
+                self,
+                interaction,
+                channel,
+                title,
+                _expand_emoji(description, interaction.guild) if description else None,
+            ),
             ephemeral=True,
         )
 
