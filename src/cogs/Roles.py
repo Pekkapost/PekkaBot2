@@ -1,26 +1,28 @@
 """
-Role assignment cog — self-assign menus, automatic on-join roles, and a
-moderator removal command.
+Role assignment cog — self-assign menus and automatic on-join roles.
 
-Slash commands (all gated on Manage Roles):
+Slash commands (all Administrator-only, and hidden from everyone else):
   /rolemenu create — post an embed with a role select menu members use to
                      give themselves roles (admin picks the roles from a menu)
+  /rolemenu edit   — change an existing menu's roles, role descriptions,
+                     title, or intro text; or delete it
   /autorole add    — open an embed with a role menu to add on-join roles
   /autorole remove — stop giving a role on join
   /autorole list   — show the server's auto-roles (ephemeral embed)
-  /role take       — remove a role from a member
 
-**Self-assign menus.** Each posted menu is a persistent view: one Select
-with the fixed custom_id `SELF_ROLE_SELECT_ID`, registered once at cog load
-so menus keep working across restarts. The callback looks up the menu's
-roles by message id, so the stored config — not the client-sent values —
-is the source of truth. Picking a role toggles it: added if the member
-lacks it, removed if they have it.
+**Self-assign menus.** Each posted menu is an embed listing its roles (each
+with an optional short description) above a Select. The Select uses the
+fixed custom_id `SELF_ROLE_SELECT_ID` and is registered once at cog load as
+a persistent view, so menus keep working across restarts. The callback
+looks up the menu's roles by message id, so the stored config — not the
+client-sent values — is the source of truth. Picking a role toggles it:
+added if the member lacks it, removed if they have it. Admin edits are
+saved and pushed to the posted message immediately.
 
 **Safety rules.** Discord only lets an account assign roles strictly below
 its own highest role. The bot enforces the same rule for the *invoker*
-(unless they own the server) and checks its own position, so Manage Roles
-can't be used to hand out a role above the moderator. Roles carrying
+(unless they own the server) and checks its own position, so an admin
+can't use the bot to hand out a role above their own. Roles carrying
 moderator-level permissions (`discord.Permissions.elevated()`, e.g.
 Administrator, Ban Members) are refused for auto-roles and self-assign
 menus, since either would hand them to arbitrary members.
@@ -34,8 +36,7 @@ and in the Developer Portal) — without it Discord never sends join events.
 
 State is persisted in `data/Roles.json`:
   {"auto_roles": {"<guild_id>": [<role_id>, ...]},
-   "menus": {"<message_id>": {"guild_id": int, "channel_id": int,
-                               "role_ids": [<role_id>, ...]}}}
+   "menus": {"<message_id>": RoleMenu}}
 Writes are atomic (write-tmp + rename) and loads tolerate corrupted files by
 quarantining them and starting fresh.
 """
@@ -58,7 +59,11 @@ class RoleMenu(TypedDict):
 
     guild_id: int
     channel_id: int
+    title: str
+    description: str | None
     role_ids: list[int]
+    # Keyed by str(role_id) because JSON object keys are always strings.
+    role_descriptions: dict[str, str]
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +82,16 @@ SELF_ROLE_SELECT_ID = "pekkabot:rolemenu"
 # Discord caps a select menu at 25 options / 25 picked values.
 MAX_MENU_ROLES = 25
 
-# How long the admin-only setup menus stay usable before they're disabled.
+# Embed descriptions cap at 4096 chars. The menu embed holds the intro text
+# plus one "<@&id> — description" line per role: 750 + 25 × ~130 ≈ 4000.
+# 100 is also Discord's limit for a select option's description.
+MAX_MENU_INTRO_LEN = 750
+MAX_ROLE_DESCRIPTION_LEN = 100
+
+DEFAULT_MENU_TITLE = "Pick your roles"
+MENU_FOOTER = "Pick a role to add it; pick it again to remove it."
+
+# How long the admin-only setup/edit menus stay usable before they're disabled.
 ADMIN_MENU_TIMEOUT_SECONDS = 300
 
 # Role mentions in replies are for display only; never ping anyone.
@@ -136,6 +150,11 @@ def _elevation_problem(role: discord.Role) -> str | None:
     return None
 
 
+def _is_usable(role: discord.Role | None) -> bool:
+    """True if the bot can hand `role` out right now (exists, below the bot, not elevated)."""
+    return role is not None and role.is_assignable() and _elevation_problem(role) is None
+
+
 def _split_by_problem(
     roles: list[discord.Role], actor: discord.Member
 ) -> tuple[list[discord.Role], list[str]]:
@@ -167,6 +186,31 @@ def _mention_list(role_ids: list[int], guild: discord.Guild) -> str:
     return "\n".join(lines)
 
 
+def _menu_roles(menu: RoleMenu, guild: discord.Guild) -> list[discord.Role]:
+    """The menu's roles the bot can currently hand out, in stored order."""
+    return [role for role in map(guild.get_role, menu["role_ids"]) if _is_usable(role)]
+
+
+def _menu_embed(menu: RoleMenu, roles: list[discord.Role]) -> discord.Embed:
+    """The public embed: title, optional intro, then one line per role."""
+    lines = []
+    if menu["description"]:
+        lines += [menu["description"], ""]
+    for role in roles:
+        role_description = menu["role_descriptions"].get(str(role.id))
+        lines.append(f"{role.mention} — {role_description}" if role_description else role.mention)
+    embed = discord.Embed(
+        title=menu["title"], description="\n".join(lines) or None, colour=EMBED_COLOUR
+    )
+    embed.set_footer(text=MENU_FOOTER)
+    return embed
+
+
+def _sorted_by_position(roles: list[discord.Role]) -> list[discord.Role]:
+    """Highest role first, matching the order Discord shows in the member list."""
+    return sorted(roles, key=lambda role: role.position, reverse=True)
+
+
 # ---------------------------------------------------------------------------
 # Persistence (Roles.json)
 # ---------------------------------------------------------------------------
@@ -179,6 +223,11 @@ def _load_state() -> dict:
     """
     Read the persisted role config. Missing file → empty state. Corrupt
     file → quarantined to Roles.json.bad-<timestamp> and started fresh.
+
+    Menus posted before per-role descriptions existed get an empty
+    `role_descriptions`. Their `title`/`description` were only stored on
+    the Discord message, so those are backfilled lazily by `/rolemenu edit`
+    (see `Roles._backfill_menu_text`).
     """
     if not os.path.exists(DATA_PATH):
         return _empty_state()
@@ -200,6 +249,8 @@ def _load_state() -> dict:
         return _empty_state()
     data.setdefault("auto_roles", {})
     data.setdefault("menus", {})
+    for menu in data["menus"].values():
+        menu.setdefault("role_descriptions", {})
     return data
 
 
@@ -208,8 +259,48 @@ def _save_state(state: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Views (embed menus)
+# Views and modals
 # ---------------------------------------------------------------------------
+
+class SelfRoleMenuView(discord.ui.View):
+    """
+    Persistent public view attached to every posted self-assign menu.
+
+    Built with options when posting or refreshing a menu; built empty at cog
+    load purely so discord.py can route clicks on menus posted before a
+    restart (it matches on `SELF_ROLE_SELECT_ID`, not on the options).
+    """
+
+    def __init__(
+        self,
+        cog: "Roles",
+        roles: list[discord.Role] | None = None,
+        role_descriptions: dict[str, str] | None = None,
+    ):
+        super().__init__(timeout=None)
+        self.cog = cog
+        roles = roles or []
+        role_descriptions = role_descriptions or {}
+        self.select = discord.ui.Select(
+            custom_id=SELF_ROLE_SELECT_ID,
+            placeholder="Pick a role to add or remove it",
+            min_values=1,
+            max_values=max(len(roles), 1),
+            options=[
+                discord.SelectOption(
+                    label=role.name,
+                    value=str(role.id),
+                    description=role_descriptions.get(str(role.id)) or None,
+                )
+                for role in roles
+            ],
+        )
+        self.select.callback = self._on_select
+        self.add_item(self.select)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        await self.cog._toggle_self_roles(interaction)
+
 
 class _AdminMenuView(discord.ui.View):
     """
@@ -267,18 +358,25 @@ class AutoRoleAddView(_AdminMenuView):
 
 
 class RoleMenuSetupView(_AdminMenuView):
-    """Ephemeral embed menu for picking which roles a new self-assign menu offers."""
+    """
+    Ephemeral embed menu for picking which roles a new self-assign menu offers.
+
+    Picking posts the menu, then swaps this message to the editor so the
+    admin can add role descriptions straight away.
+    """
 
     def __init__(
         self,
         cog: "Roles",
         origin: discord.Interaction,
         channel: discord.TextChannel,
-        panel_embed: discord.Embed,
+        title: str,
+        description: str | None,
     ):
         super().__init__(cog, origin)
         self.channel = channel
-        self.panel_embed = panel_embed
+        self.title = title
+        self.description = description
 
     @discord.ui.select(
         cls=discord.ui.RoleSelect,
@@ -288,63 +386,289 @@ class RoleMenuSetupView(_AdminMenuView):
     )
     async def pick(self, interaction: discord.Interaction, select: discord.ui.RoleSelect) -> None:
         allowed, rejected = _split_by_problem(select.values, interaction.user)
-        skipped_note = ("\n\n**Skipped:**\n" + "\n".join(rejected)) if rejected else ""
+        skipped_note = ("**Skipped:**\n" + "\n".join(rejected)) if rejected else ""
         if not allowed:
             await interaction.response.edit_message(
-                content="None of those roles can be offered. Pick others." + skipped_note,
+                content="None of those roles can be offered. Pick others.\n\n" + skipped_note,
                 view=self,
                 allowed_mentions=_NO_MENTIONS,
             )
             return
-        allowed.sort(key=lambda role: role.position, reverse=True)
+        allowed = _sorted_by_position(allowed)
+        menu: RoleMenu = {
+            "guild_id": interaction.guild_id,
+            "channel_id": self.channel.id,
+            "title": self.title,
+            "description": self.description,
+            "role_ids": [role.id for role in allowed],
+            "role_descriptions": {},
+        }
         try:
             message = await self.channel.send(
-                embed=self.panel_embed, view=SelfRoleMenuView(self.cog, allowed)
+                embed=_menu_embed(menu, allowed), view=SelfRoleMenuView(self.cog, allowed)
             )
         except discord.HTTPException as e:
             await interaction.response.edit_message(
                 content=f"Failed to post the menu in {self.channel.mention}: {e}.", view=self
             )
             return
-        self.cog._register_menu(message, allowed)
+        self.cog._register_menu(message.id, menu)
         self.stop()
-        await interaction.response.edit_message(
-            content=(
-                f"Posted a role menu in {self.channel.mention} offering "
-                f"{', '.join(r.mention for r in allowed)}. Delete that message to retire it."
-                + skipped_note
+        note = (
+            f"Posted in {self.channel.mention}. Use **Describe a role** below to add a "
+            "short description under each role."
+        )
+        await RoleMenuEditorView.show(
+            self.cog,
+            interaction,
+            self.origin,
+            message.id,
+            "\n\n".join(filter(None, [note, skipped_note])),
+        )
+
+
+class RoleMenuEditorView(_AdminMenuView):
+    """
+    Ephemeral editor for one posted menu.
+
+    Every change is saved and pushed to the posted message immediately, then
+    the editor re-renders itself (a fresh view, so select defaults and the
+    describe-a-role options always reflect the saved state).
+    """
+
+    def __init__(
+        self, cog: "Roles", origin: discord.Interaction, message_id: int, guild: discord.Guild
+    ):
+        super().__init__(cog, origin)
+        self.message_id = message_id
+        self.confirm_delete = False
+        menu = cog.state["menus"][str(message_id)]
+        current = [role for role in map(guild.get_role, menu["role_ids"]) if role is not None]
+
+        self.roles_select = discord.ui.RoleSelect(
+            placeholder="Change which roles the menu offers",
+            min_values=1,
+            max_values=MAX_MENU_ROLES,
+            default_values=current,
+            row=0,
+        )
+        self.roles_select.callback = self._on_roles
+        self.add_item(self.roles_select)
+
+        self.describe_select = discord.ui.Select(
+            placeholder="Describe a role",
+            options=[
+                discord.SelectOption(
+                    label=role.name,
+                    value=str(role.id),
+                    description=menu["role_descriptions"].get(str(role.id)) or "No description",
+                )
+                for role in current
+            ] or [discord.SelectOption(label="No roles", value="0")],
+            disabled=not current,
+            row=1,
+        )
+        self.describe_select.callback = self._on_describe
+        self.add_item(self.describe_select)
+
+        text_button = discord.ui.Button(label="Edit title & text", row=2)
+        text_button.callback = self._on_text
+        self.add_item(text_button)
+
+        self.delete_button = discord.ui.Button(
+            label="Delete menu", style=discord.ButtonStyle.danger, row=2
+        )
+        self.delete_button.callback = self._on_delete
+        self.add_item(self.delete_button)
+
+    @property
+    def menu(self) -> RoleMenu:
+        return self.cog.state["menus"][str(self.message_id)]
+
+    @classmethod
+    async def show(
+        cls,
+        cog: "Roles",
+        interaction: discord.Interaction,
+        origin: discord.Interaction,
+        message_id: int,
+        note: str = "",
+    ) -> None:
+        """Render the editor into the message `interaction` belongs to (or a new one)."""
+        guild = interaction.guild
+        menu = cog.state["menus"][str(message_id)]
+        channel = guild.get_channel_or_thread(menu["channel_id"])
+        jump = f"https://discord.com/channels/{guild.id}/{menu['channel_id']}/{message_id}"
+        header = discord.Embed(
+            title="Editing role menu",
+            description=(
+                f"[Posted menu]({jump}) in {channel.mention if channel else 'a deleted channel'}. "
+                "Changes go live immediately. Preview:"
             ),
-            embed=None,
-            view=None,
+            colour=EMBED_COLOUR,
+        )
+        if note:
+            header.add_field(name="Last change", value=note[:1024], inline=False)
+        kwargs = dict(
+            content=None,
+            embeds=[header, _menu_embed(menu, _menu_roles(menu, guild))],
+            view=cls(cog, origin, message_id, guild),
             allowed_mentions=_NO_MENTIONS,
         )
+        if interaction.response.is_done():
+            await interaction.edit_original_response(**kwargs)
+        elif interaction.message is not None:
+            await interaction.response.edit_message(**kwargs)
+        else:
+            del kwargs["content"]
+            await interaction.response.send_message(ephemeral=True, **kwargs)
 
-
-class SelfRoleMenuView(discord.ui.View):
-    """
-    Persistent public view attached to every posted self-assign menu.
-
-    Built with options when posting or refreshing a menu; built empty at cog
-    load purely so discord.py can route clicks on menus posted before a
-    restart (it matches on `SELF_ROLE_SELECT_ID`, not on the options).
-    """
-
-    def __init__(self, cog: "Roles", roles: list[discord.Role] | None = None):
-        super().__init__(timeout=None)
-        self.cog = cog
-        roles = roles or []
-        self.select = discord.ui.Select(
-            custom_id=SELF_ROLE_SELECT_ID,
-            placeholder="Pick a role to add or remove it",
-            min_values=1,
-            max_values=max(len(roles), 1),
-            options=[discord.SelectOption(label=role.name, value=str(role.id)) for role in roles],
+    async def apply(self, interaction: discord.Interaction, note: str) -> None:
+        """Save state, push the posted menu, and re-render the editor with `note`."""
+        _save_state(self.cog.state)
+        problem = await self.cog._push_menu_update(interaction.guild, self.message_id)
+        self.stop()
+        if problem and str(self.message_id) not in self.cog.state["menus"]:
+            # The posted message is gone, so the menu was retired; nothing to edit.
+            await interaction.response.edit_message(
+                content=problem, embeds=[], view=None, allowed_mentions=_NO_MENTIONS
+            )
+            return
+        await RoleMenuEditorView.show(
+            self.cog,
+            interaction,
+            self.origin,
+            self.message_id,
+            "\n".join(filter(None, [note, problem])),
         )
-        self.select.callback = self._on_select
-        self.add_item(self.select)
 
-    async def _on_select(self, interaction: discord.Interaction) -> None:
-        await self.cog._toggle_self_roles(interaction)
+    async def _on_roles(self, interaction: discord.Interaction) -> None:
+        """Replace the menu's role set; only newly added roles are re-validated."""
+        menu = self.menu
+        current_ids = set(menu["role_ids"])
+        picked = self.roles_select.values
+        new_roles = [role for role in picked if role.id not in current_ids]
+        allowed_new, rejected = _split_by_problem(new_roles, interaction.user)
+        final = _sorted_by_position(
+            [role for role in picked if role.id in current_ids] + allowed_new
+        )
+        if not final:
+            await RoleMenuEditorView.show(
+                self.cog, interaction, self.origin, self.message_id,
+                "A menu needs at least one role. Nothing changed.\n" + "\n".join(rejected),
+            )
+            self.stop()
+            return
+        final_ids = [role.id for role in final]
+        removed = current_ids - set(final_ids)
+        menu["role_ids"] = final_ids
+        for role_id in removed:
+            menu["role_descriptions"].pop(str(role_id), None)
+        lines = []
+        if allowed_new:
+            lines.append("Added " + ", ".join(r.mention for r in allowed_new) + ".")
+        if removed:
+            lines.append(f"Removed {len(removed)} role(s).")
+        lines += rejected
+        await self.apply(interaction, "\n".join(lines) or "No changes.")
+
+    async def _on_describe(self, interaction: discord.Interaction) -> None:
+        role = interaction.guild.get_role(int(self.describe_select.values[0]))
+        if role is None:
+            await RoleMenuEditorView.show(
+                self.cog, interaction, self.origin, self.message_id, "That role was deleted."
+            )
+            self.stop()
+            return
+        await interaction.response.send_modal(RoleDescriptionModal(self, role))
+
+    async def _on_text(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(MenuTextModal(self))
+
+    async def _on_delete(self, interaction: discord.Interaction) -> None:
+        """First click arms the button; second click deletes the posted menu."""
+        if not self.confirm_delete:
+            self.confirm_delete = True
+            self.delete_button.label = "Click again to delete"
+            await interaction.response.edit_message(view=self)
+            return
+        menu = self.menu
+        channel = interaction.guild.get_channel_or_thread(menu["channel_id"])
+        if channel is not None:
+            try:
+                await channel.get_partial_message(self.message_id).delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as e:
+                await interaction.response.edit_message(
+                    content=f"Couldn't delete the menu message: {e}.", view=self
+                )
+                return
+        self.cog._forget_menus({self.message_id})
+        self.stop()
+        await interaction.response.edit_message(
+            content="Role menu deleted.", embeds=[], view=None
+        )
+
+
+class RoleDescriptionModal(discord.ui.Modal, title="Describe role"):
+    """One-field modal for setting (or clearing) a role's line in a menu."""
+
+    def __init__(self, editor: RoleMenuEditorView, role: discord.Role):
+        super().__init__(timeout=ADMIN_MENU_TIMEOUT_SECONDS)
+        self.editor = editor
+        self.role = role
+        self.text = discord.ui.TextInput(
+            label=f"Description for {role.name}"[:45],
+            placeholder="Shown next to the role. Leave empty to remove.",
+            default=editor.menu["role_descriptions"].get(str(role.id)),
+            required=False,
+            max_length=MAX_ROLE_DESCRIPTION_LEN,
+        )
+        self.add_item(self.text)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if str(self.editor.message_id) not in self.editor.cog.state["menus"]:
+            await interaction.response.send_message("That menu was deleted.", ephemeral=True)
+            return
+        descriptions = self.editor.menu["role_descriptions"]
+        value = self.text.value.strip()
+        if value:
+            descriptions[str(self.role.id)] = value
+            note = f"Updated the description for {self.role.mention}."
+        else:
+            descriptions.pop(str(self.role.id), None)
+            note = f"Cleared the description for {self.role.mention}."
+        await self.editor.apply(interaction, note)
+
+
+class MenuTextModal(discord.ui.Modal, title="Edit role menu"):
+    """Modal for a menu's embed title and intro text."""
+
+    def __init__(self, editor: RoleMenuEditorView):
+        super().__init__(timeout=ADMIN_MENU_TIMEOUT_SECONDS)
+        self.editor = editor
+        self.title_input = discord.ui.TextInput(
+            label="Title", default=editor.menu["title"], max_length=256
+        )
+        self.intro_input = discord.ui.TextInput(
+            label="Intro text (optional)",
+            style=discord.TextStyle.paragraph,
+            default=editor.menu["description"],
+            required=False,
+            max_length=MAX_MENU_INTRO_LEN,
+        )
+        self.add_item(self.title_input)
+        self.add_item(self.intro_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if str(self.editor.message_id) not in self.editor.cog.state["menus"]:
+            await interaction.response.send_message("That menu was deleted.", ephemeral=True)
+            return
+        menu = self.editor.menu
+        menu["title"] = self.title_input.value.strip() or DEFAULT_MENU_TITLE
+        menu["description"] = self.intro_input.value.strip() or None
+        await self.editor.apply(interaction, "Updated the title and intro text.")
 
 
 # ---------------------------------------------------------------------------
@@ -352,7 +676,7 @@ class SelfRoleMenuView(discord.ui.View):
 # ---------------------------------------------------------------------------
 
 class Roles(commands.Cog):
-    """Cog for self-assign role menus, on-join auto-roles, and /role take."""
+    """Cog for self-assign role menus and on-join auto-roles."""
 
     def __init__(self, client):
         self.client = client
@@ -364,17 +688,17 @@ class Roles(commands.Cog):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """
-        Hard-gate every slash command in this cog on Manage Roles.
+        Hard-gate every slash command in this cog on Administrator.
 
-        The groups' default_permissions is only a Discord-side hint that
-        admins can override in Server Settings → Integrations; this is the
-        server-side enforcement. It does not apply to the public role menus,
-        which are component interactions handled by SelfRoleMenuView.
+        The groups' default_permissions hides the commands from non-admins,
+        but server owners can override that in Server Settings → Integrations;
+        this is the server-side enforcement. It does not apply to the public role menus
+        (component interactions) or to autocomplete, which checks separately.
         """
-        if interaction.permissions.manage_roles:
+        if interaction.permissions.administrator:
             return True
         await interaction.response.send_message(
-            "You need the **Manage Roles** permission to use role commands.",
+            "You need the **Administrator** permission to use role commands.",
             ephemeral=True,
         )
         return False
@@ -386,7 +710,7 @@ class Roles(commands.Cog):
     rolemenu_group = app_commands.Group(
         name="rolemenu",
         description="Post menus that let members pick their own roles.",
-        default_permissions=discord.Permissions(manage_roles=True),
+        default_permissions=discord.Permissions(administrator=True),
         guild_only=True,
     )
 
@@ -394,14 +718,14 @@ class Roles(commands.Cog):
     @app_commands.describe(
         channel="Where to post the menu",
         title="Embed title shown above the menu",
-        description="Embed text shown above the menu",
+        description="Intro text shown above the role list",
     )
     async def rolemenu_create(
         self,
         interaction: discord.Interaction,
         channel: discord.TextChannel,
-        title: app_commands.Range[str, 1, 256] = "Pick your roles",
-        description: app_commands.Range[str, 1, 2000] | None = None,
+        title: app_commands.Range[str, 1, 256] = DEFAULT_MENU_TITLE,
+        description: app_commands.Range[str, 1, MAX_MENU_INTRO_LEN] | None = None,
     ) -> None:
         """Check channel access, then open the admin menu for choosing the roles."""
         if not channel.permissions_for(interaction.user).send_messages:
@@ -418,21 +742,56 @@ class Roles(commands.Cog):
                 ephemeral=True,
             )
             return
-        panel_embed = discord.Embed(title=title, description=description, colour=EMBED_COLOUR)
-        panel_embed.set_footer(text="Pick a role to add it; pick it again to remove it.")
         setup_embed = discord.Embed(
             title="New role menu",
             description=(
                 f"Choose up to {MAX_MENU_ROLES} roles members in {channel.mention} can give "
-                "themselves. The menu is posted as soon as you pick."
+                "themselves. The menu is posted as soon as you pick; you can add role "
+                "descriptions right after."
             ),
             colour=EMBED_COLOUR,
         )
         await interaction.response.send_message(
-            embeds=[setup_embed, panel_embed],
-            view=RoleMenuSetupView(self, interaction, channel, panel_embed),
+            embed=setup_embed,
+            view=RoleMenuSetupView(self, interaction, channel, title, description),
             ephemeral=True,
         )
+
+    @rolemenu_group.command(name="edit", description="Edit or delete a role menu.")
+    @app_commands.describe(menu="The role menu to edit")
+    async def rolemenu_edit(self, interaction: discord.Interaction, menu: str) -> None:
+        """Open the editor for a menu chosen via autocomplete (value = message id)."""
+        record = self.state["menus"].get(menu)
+        if record is None or record["guild_id"] != interaction.guild_id:
+            await interaction.response.send_message(
+                "No role menu found — pick one from the suggestions.", ephemeral=True
+            )
+            return
+        problem = await self._backfill_menu_text(interaction.guild, int(menu))
+        if problem:
+            await interaction.response.send_message(problem, ephemeral=True)
+            return
+        await RoleMenuEditorView.show(self, interaction, interaction, int(menu))
+
+    @rolemenu_edit.autocomplete("menu")
+    async def _menu_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        # Autocomplete bypasses interaction_check, so gate it here too.
+        if not interaction.permissions.administrator:
+            return []
+        choices = []
+        for message_id, menu in self.state["menus"].items():
+            if menu["guild_id"] != interaction.guild_id:
+                continue
+            channel = interaction.guild.get_channel_or_thread(menu["channel_id"])
+            label = (
+                f"{menu.get('title') or 'Role menu'} — "
+                f"#{channel.name if channel else 'deleted-channel'}"
+            )
+            if current.lower() in label.lower():
+                choices.append(app_commands.Choice(name=label[:100], value=message_id))
+        return choices[:25]
 
     # -----------------------------------------------------------------------
     # Automatic assignment config (/autorole)
@@ -441,7 +800,7 @@ class Roles(commands.Cog):
     autorole_group = app_commands.Group(
         name="autorole",
         description="Configure roles given automatically to new members.",
-        default_permissions=discord.Permissions(manage_roles=True),
+        default_permissions=discord.Permissions(administrator=True),
         guild_only=True,
     )
 
@@ -466,7 +825,7 @@ class Roles(commands.Cog):
                 allowed_mentions=_NO_MENTIONS,
             )
             return
-        self._forget_role(interaction.guild_id, role.id)
+        self._forget_auto_role(interaction.guild_id, role.id)
         await interaction.response.send_message(
             f"New members will no longer receive {role.mention}. "
             "Members who already have it keep it.",
@@ -478,48 +837,6 @@ class Roles(commands.Cog):
     async def autorole_list(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message(
             embed=self._auto_roles_embed(interaction.guild),
-            ephemeral=True,
-            allowed_mentions=_NO_MENTIONS,
-        )
-
-    # -----------------------------------------------------------------------
-    # Moderator removal (/role)
-    # -----------------------------------------------------------------------
-
-    role_group = app_commands.Group(
-        name="role",
-        description="Moderate members' roles.",
-        default_permissions=discord.Permissions(manage_roles=True),
-        guild_only=True,
-    )
-
-    @role_group.command(name="take", description="Remove a role from a member.")
-    @app_commands.describe(member="Who loses the role", role="The role to remove")
-    async def take(
-        self, interaction: discord.Interaction, member: discord.Member, role: discord.Role
-    ) -> None:
-        """Validate hierarchy, then remove `role` from `member`."""
-        problem = _assignability_problem(role, interaction.user)
-        if problem:
-            await interaction.response.send_message(
-                problem, ephemeral=True, allowed_mentions=_NO_MENTIONS
-            )
-            return
-        if role not in member.roles:
-            await interaction.response.send_message(
-                f"{member.mention} doesn't have {role.mention}.",
-                ephemeral=True,
-                allowed_mentions=_NO_MENTIONS,
-            )
-            return
-        reason = f"/role take by {interaction.user} ({interaction.user.id})"
-        try:
-            await member.remove_roles(role, reason=reason)
-        except discord.HTTPException as e:
-            await interaction.response.send_message(f"Failed to remove role: {e}.", ephemeral=True)
-            return
-        await interaction.response.send_message(
-            f"Removed {role.mention} from {member.mention}.",
             ephemeral=True,
             allowed_mentions=_NO_MENTIONS,
         )
@@ -543,7 +860,17 @@ class Roles(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: discord.Role) -> None:
-        self._forget_role(role.guild.id, role.id)
+        # Posted menus keep showing the deleted role's line until the next edit;
+        # its option disappears from the select on the next member click.
+        self._forget_auto_role(role.guild.id, role.id)
+        changed = False
+        for menu in self.state["menus"].values():
+            if menu["guild_id"] == role.guild.id and role.id in menu["role_ids"]:
+                menu["role_ids"].remove(role.id)
+                menu["role_descriptions"].pop(str(role.id), None)
+                changed = True
+        if changed:
+            _save_state(self.state)
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
@@ -556,7 +883,7 @@ class Roles(commands.Cog):
         self._forget_menus(payload.message_ids)
 
     # -----------------------------------------------------------------------
-    # Private helpers
+    # Private helpers — auto-roles
     # -----------------------------------------------------------------------
 
     def _auto_roles_embed(self, guild: discord.Guild) -> discord.Embed:
@@ -586,35 +913,105 @@ class Roles(commands.Cog):
             del self.state["auto_roles"][str(guild_id)]
         return added
 
-    def _register_menu(self, message: discord.Message, roles: list[discord.Role]) -> None:
-        self.state["menus"][str(message.id)] = {
-            "guild_id": message.guild.id,
-            "channel_id": message.channel.id,
-            "role_ids": [role.id for role in roles],
-        }
-        _save_state(self.state)
-
-    def _forget_role(self, guild_id: int, role_id: int) -> None:
-        """Remove a role from the guild's auto-roles and every role menu in that guild."""
-        changed = False
+    def _forget_auto_role(self, guild_id: int, role_id: int) -> None:
+        """Remove a role from the guild's auto-roles, dropping the guild key when empty."""
         key = str(guild_id)
         auto = self.state["auto_roles"].get(key, [])
-        if role_id in auto:
-            auto.remove(role_id)
-            if not auto:
-                del self.state["auto_roles"][key]
-            changed = True
-        for menu in self.state["menus"].values():
-            if menu["guild_id"] == guild_id and role_id in menu["role_ids"]:
-                menu["role_ids"].remove(role_id)
-                changed = True
-        if changed:
-            _save_state(self.state)
+        if role_id not in auto:
+            return
+        auto.remove(role_id)
+        if not auto:
+            del self.state["auto_roles"][key]
+        _save_state(self.state)
+
+    async def _apply_auto_roles(self, member: discord.Member) -> None:
+        """
+        Give `member` every configured auto-role the bot can currently assign.
+
+        Roles that were deleted, moved above the bot, or given elevated
+        permissions are skipped with a warning rather than failing the batch.
+        """
+        guild = member.guild
+        roles = []
+        for role_id in self.state["auto_roles"].get(str(guild.id), []):
+            role = guild.get_role(role_id)
+            if not _is_usable(role):
+                logger.warning("Skipping unassignable auto-role %s in guild %s", role_id, guild.id)
+                continue
+            if role not in member.roles:
+                roles.append(role)
+        if not roles:
+            return
+        try:
+            await member.add_roles(*roles, reason="Auto-role on join")
+        except discord.HTTPException:
+            logger.exception(
+                "Failed to apply auto-roles to member %s in guild %s", member.id, guild.id
+            )
+
+    # -----------------------------------------------------------------------
+    # Private helpers — role menus
+    # -----------------------------------------------------------------------
+
+    def _register_menu(self, message_id: int, menu: RoleMenu) -> None:
+        self.state["menus"][str(message_id)] = menu
+        _save_state(self.state)
 
     def _forget_menus(self, message_ids: set[int]) -> None:
         removed = [mid for mid in map(str, message_ids) if self.state["menus"].pop(mid, None)]
         if removed:
             _save_state(self.state)
+
+    async def _backfill_menu_text(self, guild: discord.Guild, message_id: int) -> str | None:
+        """
+        Copy title/intro from the posted embed into menus that pre-date storing them.
+
+        Returns a user-facing problem string if the message can't be read.
+        """
+        menu = self.state["menus"][str(message_id)]
+        if "title" in menu:
+            return None
+        channel = guild.get_channel_or_thread(menu["channel_id"])
+        if channel is None:
+            self._forget_menus({message_id})
+            return "That menu's channel no longer exists, so the menu was removed."
+        try:
+            message = await channel.fetch_message(message_id)
+        except discord.NotFound:
+            self._forget_menus({message_id})
+            return "That menu's message no longer exists, so the menu was removed."
+        except discord.HTTPException as e:
+            return f"Couldn't read the menu message: {e}."
+        embed = message.embeds[0] if message.embeds else None
+        menu["title"] = (embed.title if embed else None) or DEFAULT_MENU_TITLE
+        menu["description"] = embed.description if embed else None
+        _save_state(self.state)
+        return None
+
+    async def _push_menu_update(self, guild: discord.Guild, message_id: int) -> str | None:
+        """
+        Re-render the posted menu from saved state.
+
+        Returns a user-facing problem string on failure. If the message is
+        gone, the menu is forgotten.
+        """
+        menu = self.state["menus"][str(message_id)]
+        channel = guild.get_channel_or_thread(menu["channel_id"])
+        if channel is None:
+            self._forget_menus({message_id})
+            return "The menu's channel no longer exists, so the menu was removed."
+        roles = _menu_roles(menu, guild)
+        view = SelfRoleMenuView(self, roles, menu["role_descriptions"]) if roles else None
+        try:
+            await channel.get_partial_message(message_id).edit(
+                embed=_menu_embed(menu, roles), view=view
+            )
+        except discord.NotFound:
+            self._forget_menus({message_id})
+            return "The menu message was deleted, so the menu was removed."
+        except discord.HTTPException as e:
+            return f"Saved, but couldn't update the posted menu: {e}."
+        return None
 
     async def _toggle_self_roles(self, interaction: discord.Interaction) -> None:
         """
@@ -622,8 +1019,8 @@ class Roles(commands.Cog):
 
         Re-validates every role at click time (it may have been deleted,
         moved above the bot, or given elevated permissions since the menu
-        was posted). The panel is re-rendered from the stored config, which
-        both clears the member's pick and drops options for deleted roles.
+        was posted). The select is re-rendered from the stored config, which
+        both clears the member's pick and drops options for unusable roles.
         """
         menu: RoleMenu | None = self.state["menus"].get(str(interaction.message.id))
         if menu is None:
@@ -634,10 +1031,7 @@ class Roles(commands.Cog):
         guild = interaction.guild
         member = interaction.user
         picked = {int(value) for value in interaction.data.get("values", [])}
-        live_roles = [
-            role for role in map(guild.get_role, menu["role_ids"])
-            if role is not None and role.is_assignable() and _elevation_problem(role) is None
-        ]
+        live_roles = _menu_roles(menu, guild)
         to_add, to_remove = [], []
         for role in live_roles:
             if role.id in picked:
@@ -658,37 +1052,13 @@ class Roles(commands.Cog):
         if unavailable:
             lines.append("Some picks aren't available right now and were skipped.")
 
-        await interaction.response.edit_message(
-            view=SelfRoleMenuView(self, live_roles) if live_roles else None
-        )
+        # Only the view is re-rendered: menus posted before titles were stored
+        # would otherwise lose their custom embed text.
+        view = SelfRoleMenuView(self, live_roles, menu["role_descriptions"]) if live_roles else None
+        await interaction.response.edit_message(view=view)
         await interaction.followup.send(
             "\n".join(lines) or "No changes.", ephemeral=True, allowed_mentions=_NO_MENTIONS
         )
-
-    async def _apply_auto_roles(self, member: discord.Member) -> None:
-        """
-        Give `member` every configured auto-role the bot can currently assign.
-
-        Roles that were deleted, moved above the bot, or given elevated
-        permissions are skipped with a warning rather than failing the batch.
-        """
-        guild = member.guild
-        roles = []
-        for role_id in self.state["auto_roles"].get(str(guild.id), []):
-            role = guild.get_role(role_id)
-            if role is None or not role.is_assignable() or _elevation_problem(role):
-                logger.warning("Skipping unassignable auto-role %s in guild %s", role_id, guild.id)
-                continue
-            if role not in member.roles:
-                roles.append(role)
-        if not roles:
-            return
-        try:
-            await member.add_roles(*roles, reason="Auto-role on join")
-        except discord.HTTPException:
-            logger.exception(
-                "Failed to apply auto-roles to member %s in guild %s", member.id, guild.id
-            )
 
 
 async def setup(client):

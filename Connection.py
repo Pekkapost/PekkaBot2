@@ -32,6 +32,11 @@ from discord.ext.commands import Bot, CommandNotFound
 
 SYNC_GUILD_ID: int | None = None
 
+# Cog modules (file names under src/cogs/, without .py) that are kept in the
+# repo but not loaded. Their slash commands disappear on the next sync, and
+# any background tasks they own don't run. Remove a name to re-enable it.
+DISABLED_COGS: set[str] = {"Reminders"}
+
 # Bot logs go to output.log in the launch directory.
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -68,12 +73,16 @@ class MyClient(Bot):
 
     async def init_cogs(self):
         # Discover and load every .py file under src/cogs/ as an extension.
-        # Files starting with `_` (e.g. __init__.py, _helpers.py) are skipped.
-        # Failures are logged (with traceback) but don't block other cogs.
+        # Files starting with `_` (e.g. __init__.py, _helpers.py) and names in
+        # DISABLED_COGS are skipped. Failures are logged (with traceback) but
+        # don't block other cogs.
         cogs_dir = os.path.join(SRC, "cogs")
         for file in os.listdir(cogs_dir):
             if file.endswith(".py") and not file.startswith("_"):
                 name = file[:-3]
+                if name in DISABLED_COGS:
+                    logger.info("Skipping disabled cog %s", name)
+                    continue
                 try:
                     await self.load_extension(f"cogs.{name}")
                 except Exception:

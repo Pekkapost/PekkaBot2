@@ -88,9 +88,9 @@ The bot logs to `output.log` in the launch directory.
 |---|---|
 | [Connection.py](Connection.py) | Bot entry point at the repo root. |
 | [config/BotConstants.py](config/BotConstants.py) | Holds the Discord token and exposes `get_token()` / `get_invite_url()`. |
-| [src/cogs/Reminders.py](src/cogs/Reminders.py) | `/reminder` slash command group for recurring weekly reminders. |
+| [src/cogs/Reminders.py](src/cogs/Reminders.py) | `/reminder` slash command group for recurring weekly reminders. **Currently disabled** (see `DISABLED_COGS`). |
 | [src/cogs/Invite.py](src/cogs/Invite.py) | `/invite` slash command that returns the bot's OAuth2 invite link. |
-| [src/cogs/Roles.py](src/cogs/Roles.py) | `/rolemenu`, `/autorole`, and `/role` command groups, the self-assign role menus, and the on-join listener that applies auto-roles. |
+| [src/cogs/Roles.py](src/cogs/Roles.py) | `/rolemenu` and `/autorole` command groups, the self-assign role menus and their editor, and the on-join listener that applies auto-roles. |
 | [data/](data/) | Auto-created at runtime. Holds `Reminders.json` (reminder schedules), `UserTimezones.json` (per-user default timezones), and `Roles.json` (per-server auto-roles and posted role menus). |
 
 ## 🎀 $\color{#fda2f5}{\textbf{Adding a new cog}}$
@@ -118,9 +118,15 @@ async def setup(client):
 
 Restart the bot and the new commands appear after the next slash-command sync. Discord can take up to an hour to globally propagate brand-new slash commands the first time. Files starting with `_` (e.g. `__init__.py`, `_helpers.py`) are skipped, so you can keep cog-internal support modules alongside the cogs.
 
+To turn a cog off without deleting it, add its file name (without `.py`) to `DISABLED_COGS` in [`Connection.py`](Connection.py). Its commands disappear on the next sync and its background tasks stop; its saved data in `data/` is left untouched. Remove the name to turn it back on.
+
 ## 🎀 $\color{#fda2f5}{\textbf{Commands}}$
 
+Every active slash command is **Administrator-only**: members without Administrator don't see the commands at all, and they can't be used in DMs. The bot also checks Administrator itself when a command runs, so changing a command's permissions in *Server Settings → Integrations* won't let non-admins use it. Members only use the public role menus the commands post.
+
 ### **Reminders (Manage Messages Permission)**
+
+> **Currently disabled.** `Reminders` is listed in `DISABLED_COGS` in [`Connection.py`](Connection.py), so these commands aren't registered and scheduled reminders don't fire. Saved reminders in `data/Reminders.json` are kept. Remove it from `DISABLED_COGS` to re-enable.
 
 Five subcommands of the `/reminder` slash group. Permissions can be re-bound in *Server Settings → Integrations → [Your Bot] → reminder*.
 
@@ -146,35 +152,43 @@ where `UNIX` is the event's Unix timestamp. Discord renders that token in each v
 
 > Event starts **in 2 hours**
 
-### **Roles (Manage Roles Permission)**
+### **Roles (Administrator)**
 
-Self-assign menus via `/rolemenu`, automatic on-join roles via `/autorole`, and moderator removal via `/role`. Permissions can be re-bound in *Server Settings → Integrations → [Your Bot]*.
+Self-assign menus via `/rolemenu` and automatic on-join roles via `/autorole`.
 
 | Command | Description |
 |---|---|
-| `/rolemenu create [channel] [title] [description]` | Opens a menu where you pick up to 25 roles, then posts an embed with a role selector in `channel`. Any member can use it to give themselves those roles. Delete the posted message to retire it. |
+| `/rolemenu create [channel] [title] [description]` | Opens a menu where you pick up to 25 roles, then posts an embed listing them with a role selector in `channel`. Any member can use it to give themselves those roles. Afterwards the editor opens so you can add role descriptions. |
+| `/rolemenu edit [menu]` | Pick a menu from the suggestions to open its editor: change which roles it offers, add or change a short description per role, edit the title and intro text, or delete the menu. Changes go live immediately. |
 | `/autorole add` | Opens an embed showing the current auto-roles with a menu to pick more. New members get these roles when they join. |
 | `/autorole remove [role]` | Stop giving this role on join. Members who already have it keep it. |
 | `/autorole list` | Ephemeral embed of this server's auto-roles, flagging any the bot can't currently assign. |
-| `/role take [member] [role]` | Remove a role from a member. |
 
-You can only configure or remove roles below your own highest role (the server owner is exempt), and never `@everyone` or integration-managed roles (bot, booster, subscription). Roles with moderator-level permissions (Administrator, Ban Members, Manage Roles, …) can't be auto-roles or offered in a role menu.
+You can only configure roles below your own highest role (the server owner is exempt), and never `@everyone` or integration-managed roles (bot, booster, subscription). Roles with moderator-level permissions (Administrator, Ban Members, Manage Roles, …) can't be auto-roles or offered in a role menu.
 
 **Sample output**
 
 `/rolemenu create` posts an embed like:
 
 > **Pick your roles**
+> Choose the colour you want to show up as.
+>
+> **@Red** — Red team, scrims on Fridays
+> **@Blue** — Blue team, scrims on Saturdays
+> **@Announcements** — Get pinged for server news
+>
 > *Pick a role to add it; pick it again to remove it.*
 > `[ Pick a role to add or remove it ▾ ]`
 
+Role descriptions also appear under each option in the dropdown.
+
 Picking a role you don't have adds it; picking one you already have removes it. The bot confirms the change privately (only you can see it).
 
-### **Invite**
+### **Invite (Administrator)**
 
 | Command | Description |
 |---|---|
-| `/invite` | Posts the bot's OAuth2 invite link so anyone can add it to another server. The link itself lives in `INVITE_URL` inside [config/BotConstants.py](config/BotConstants.py). |
+| `/invite` | Posts the bot's OAuth2 invite link in the channel so it can be added to another server. The link itself lives in `INVITE_URL` inside [config/BotConstants.py](config/BotConstants.py). |
 
 ## 🎀 $\color{#fda2f5}{\textbf{Limitations}}$
 
@@ -184,11 +198,11 @@ Picking a role you don't have adds it; picking one you already have removes it. 
 - `last_fired` is keyed by ISO date in the reminder's stored timezone. Changing your `/reminder timezone` *after* a reminder fires today won't affect the dedup, but new reminders use the new zone going forward.
 - Reminder text containing `@everyone`/`@here`/`@role` is rejected unless the creator has **Mention Everyone** in the target channel. Bots can't bypass the creator's own permissions for these mentions.
 - Reminder data is global across every server the bot is in — the bot doesn't yet partition state per-guild. Auto-roles, by contrast, are stored per server.
-- Role menus offer at most 25 roles each (`MAX_MENU_ROLES`, Discord's select-menu limit). To change a menu's roles, delete it and post a new one.
-- The `/rolemenu create` and `/autorole add` setup menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
+- Role menus offer at most 25 roles each (`MAX_MENU_ROLES`, Discord's select-menu limit). Intro text is capped at 750 characters (`MAX_MENU_INTRO_LEN`) and each role description at 100 (`MAX_ROLE_DESCRIPTION_LEN`) so the embed stays within Discord's size limit.
+- The `/rolemenu create`, `/rolemenu edit`, and `/autorole add` menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
 - Auto-roles apply only to members who join *after* the role is added; existing members aren't backfilled. Bot accounts never receive auto-roles.
 - In servers with Membership Screening (rules acceptance), auto-roles are held until the new member accepts the rules.
-- If an auto-role or menu role is later moved above the bot's role or given moderator permissions, it's skipped (auto-roles log to `output.log`; `/autorole list` flags it). Deleted roles are removed from auto-roles and menus automatically.
+- If an auto-role or menu role is later moved above the bot's role or given moderator permissions, it's skipped (auto-roles log to `output.log`; `/autorole list` flags it). Deleted roles are removed from auto-roles and menus automatically; a posted menu keeps showing a deleted role's line until it's next edited.
 
 ## 🎀 $\color{#fda2f5}{\textbf{Authors}}$
 
