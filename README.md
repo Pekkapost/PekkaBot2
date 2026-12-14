@@ -70,7 +70,7 @@ In the [Discord Developer Portal](https://discord.com/developers/applications), 
 - **Server Members Intent** — turn **on**. Auto-roles need it to see members joining; without it the bot refuses to start.
 - **Message Content Intent** — leave **off** for the current slash-only setup. Only enable it later if you add prefix commands that need to read message text.
 
-For role assignment, the bot needs the **Manage Roles** permission, plus **Send Messages** and **Embed Links** in channels where it posts role menus (include these when generating `INVITE_URL`). Its own role must sit **above** every role it hands out in *Server Settings → Roles*.
+For role assignment, the bot needs the **Manage Roles** permission, plus **Send Messages**, **Embed Links**, **Add Reactions**, and **Read Message History** in channels where it posts role menus. **Manage Messages** is optional; with it, the bot also clears reactions that no longer belong to a role (include these when generating `INVITE_URL`). Its own role must sit **above** every role it hands out in *Server Settings → Roles*.
 
 ### **4. Run**
 
@@ -90,7 +90,7 @@ The bot logs to `output.log` in the launch directory. The file is overwritten on
 | [config/BotConstants.py](config/BotConstants.py) | Holds the Discord token and exposes `get_token()` / `get_invite_url()`. |
 | [src/cogs/Reminders.py](src/cogs/Reminders.py) | `/reminder` slash command group for recurring weekly reminders. **Currently disabled** (see `DISABLED_COGS`). |
 | [src/cogs/Invite.py](src/cogs/Invite.py) | `/invite` slash command that returns the bot's OAuth2 invite link. |
-| [src/cogs/Roles.py](src/cogs/Roles.py) | `/rolemenu` and `/autorole` command groups, the self-assign role menus and their editor, and the on-join listener that applies auto-roles. |
+| [src/cogs/Roles.py](src/cogs/Roles.py) | `/rolemenu` and `/autorole` command groups, the reaction role menus and their editor, the reaction listeners, and the on-join listener that applies auto-roles. |
 | [data/](data/) | Auto-created at runtime. Holds `Reminders.json` (reminder schedules), `UserTimezones.json` (per-user default timezones), and `Roles.json` (per-server auto-roles and posted role menus). |
 
 ## 🎀 $\color{#fda2f5}{\textbf{Adding a new cog}}$
@@ -122,7 +122,7 @@ To turn a cog off without deleting it, add its file name (without `.py`) to `DIS
 
 ## 🎀 $\color{#fda2f5}{\textbf{Commands}}$
 
-Every active slash command is **Administrator-only**: members without Administrator don't see the commands at all, and they can't be used in DMs. The bot also checks Administrator itself when a command runs, so changing a command's permissions in *Server Settings → Integrations* won't let non-admins use it. Members only use the public role menus the commands post.
+Every active slash command is **Administrator-only**: members without Administrator don't see the commands at all, and they can't be used in DMs. The bot also checks Administrator itself when a command runs, so changing a command's permissions in *Server Settings → Integrations* won't let non-admins use it. Members only react to the public role menus the commands post.
 
 ### **Reminders (Manage Messages Permission)**
 
@@ -154,12 +154,12 @@ where `UNIX` is the event's Unix timestamp. Discord renders that token in each v
 
 ### **Roles (Administrator)**
 
-Self-assign menus via `/rolemenu` and automatic on-join roles via `/autorole`.
+Reaction role menus via `/rolemenu` and automatic on-join roles via `/autorole`.
 
 | Command | Description |
 |---|---|
-| `/rolemenu create [channel] [title] [description]` | Opens a menu where you pick up to 25 roles, then posts an embed listing them with a role selector in `channel`. Any member can use it to give themselves those roles. Afterwards the editor opens so you can add role descriptions. |
-| `/rolemenu edit [menu]` | Pick a menu from the suggestions to open its editor: change which roles it offers, add or change a short description per role, edit the title and intro text, or delete the menu. Changes go live immediately. |
+| `/rolemenu create [channel] [title] [description]` | Opens a menu where you pick up to 20 roles, then posts an embed in `channel` with one line per role and a reaction for each. Members react to get a role and remove their reaction to drop it. Each role starts with a letter emote (🇦, 🇧, …), and the editor opens right after so you can set your own emotes and descriptions. |
+| `/rolemenu edit [menu]` | Pick a menu from the suggestions to open its editor: change which roles it offers, set a role's emote and optional description, edit the title and intro text, or delete the menu. Changes, including the reactions, go live immediately. |
 | `/autorole add` | Opens an embed showing the current auto-roles with a menu to pick more. New members get these roles when they join. |
 | `/autorole remove [role]` | Stop giving this role on join. Members who already have it keep it. |
 | `/autorole list` | Ephemeral embed of this server's auto-roles, flagging any the bot can't currently assign. |
@@ -168,23 +168,21 @@ You can only configure roles below your own highest role (the server owner is ex
 
 **Sample output**
 
-`/rolemenu create` posts an embed like:
+After setting emotes, a menu looks like:
 
 > **Pick your roles**
 > Choose the colour you want to show up as.
 >
-> **@Red** — Red team, scrims on Fridays
-> **@Blue** — Blue team, scrims on Saturdays
-> **@Announcements** — Get pinged for server news
+> 🔴 **@Red** — Red team, scrims on Fridays
+> 🔵 **@Blue** — Blue team, scrims on Saturdays
+> 📣 **@Announcements**
 >
-> *Pick a role to add it; pick it again to remove it.*
-> `[ Pick a role to add or remove it ▾ ]`
+> *React to get a role. Remove your reaction to drop it.*
+> 🔴 3  🔵 5  📣 12
 
-Role descriptions also appear under each option in the dropdown.
+An emote can be a pasted standard emoji (🔥) or one of this server's emotes, typed by name (`:pepehappy:`). Each emote can be used for only one role per menu, and Discord checks it's a real emoji before it's saved. Descriptions are optional, and they and the intro text can include emotes the same way.
 
-Descriptions and intro text can include emotes. Type a server emote by name (`:pepehappy:`) and the bot converts it when you save; paste standard emoji (🔥) directly. In the dropdown, a description's first server emote becomes that option's icon, because Discord can't show server emotes inside option text.
-
-Picking a role you don't have adds it; picking one you already have removes it. The bot confirms the change privately (only you can see it).
+Menus posted by earlier versions of the bot (with a dropdown) convert to reactions automatically when the bot starts: the dropdown is removed and each role gets a letter emote.
 
 ### **Invite (Administrator)**
 
@@ -200,12 +198,14 @@ Picking a role you don't have adds it; picking one you already have removes it. 
 - `last_fired` is keyed by ISO date in the reminder's stored timezone. Changing your `/reminder timezone` *after* a reminder fires today won't affect the dedup, but new reminders use the new zone going forward.
 - Reminder text containing `@everyone`/`@here`/`@role` is rejected unless the creator has **Mention Everyone** in the target channel. Bots can't bypass the creator's own permissions for these mentions.
 - Reminder data is global across every server the bot is in — the bot doesn't yet partition state per-guild. Auto-roles, by contrast, are stored per server.
-- Role menus offer at most 25 roles each (`MAX_MENU_ROLES`, Discord's select-menu limit). Intro text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`) and each role description at 100 (`MAX_ROLE_DESCRIPTION_LEN`). A server emote is stored as about 25 characters, so emote-heavy text can still exceed Discord's 4096-character embed limit; such edits are rejected with a message and nothing changes.
-- Standard emoji shortcodes like `:fire:` aren't converted in role menu text. Only this server's emotes are looked up by name. Paste standard emoji directly instead.
+- Role menus offer at most 20 roles each (`MAX_MENU_ROLES`, Discord's limit on different reactions per message). Older dropdown menus with more than 20 roles keep their first 20 when converted. Intro text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`) and each role description at 100 (`MAX_ROLE_DESCRIPTION_LEN`). A server emote is stored as about 25 characters, so emote-heavy text can still exceed Discord's 4096-character embed limit; such edits are rejected with a message and nothing changes.
+- Reaction changes happen silently: the bot can't reply to a reaction, so if a role can't be given (for example it was moved above the bot's role), nothing happens for the member and the reason is logged to `output.log`.
+- Removing a reaction always removes the role, even if the member got that role some other way.
+- Standard emoji shortcodes like `:fire:` aren't converted in emote or description fields. Only this server's emotes are looked up by name. Paste standard emoji directly instead.
 - The `/rolemenu create`, `/rolemenu edit`, and `/autorole add` menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
 - Auto-roles apply only to members who join *after* the role is added; existing members aren't backfilled. Bot accounts never receive auto-roles.
 - In servers with Membership Screening (rules acceptance), auto-roles are held until the new member accepts the rules.
-- If an auto-role or menu role is later moved above the bot's role or given moderator permissions, it's skipped (auto-roles log to `output.log`; `/autorole list` flags it). Deleted roles are removed from auto-roles and menus automatically; a posted menu keeps showing a deleted role's line until it's next edited.
+- If an auto-role or menu role is later moved above the bot's role or given moderator permissions, it's skipped (auto-roles log to `output.log`; `/autorole list` flags it). Deleted roles are removed from auto-roles and menus automatically; a posted menu keeps showing a deleted role's line and reaction until it's next edited.
 
 ## 🎀 $\color{#fda2f5}{\textbf{Authors}}$
 
