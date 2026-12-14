@@ -206,6 +206,30 @@ def _menu_embed(menu: RoleMenu, roles: list[discord.Role]) -> discord.Embed:
     return embed
 
 
+async def _report_component_error(
+    interaction: discord.Interaction, error: Exception, detailed: bool
+) -> None:
+    """
+    Log a failed menu interaction and tell the user instead of "This interaction failed".
+
+    `detailed` includes the exception summary; only use it for admin-only menus.
+    """
+    logger.error("Unhandled error in role menu interaction", exc_info=error)
+    notice = (
+        f"Something went wrong: `{type(error).__name__}: {error}`"[:1900]
+        + "\nFull details are in `output.log`."
+        if detailed
+        else "Something went wrong with this role menu — please tell an admin."
+    )
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(notice, ephemeral=True)
+        else:
+            await interaction.response.send_message(notice, ephemeral=True)
+    except discord.HTTPException:
+        logger.exception("Could not report a role menu error to the user")
+
+
 def _sorted_by_position(roles: list[discord.Role]) -> list[discord.Role]:
     """Highest role first, matching the order Discord shows in the member list."""
     return sorted(roles, key=lambda role: role.position, reverse=True)
@@ -301,6 +325,11 @@ class SelfRoleMenuView(discord.ui.View):
     async def _on_select(self, interaction: discord.Interaction) -> None:
         await self.cog._toggle_self_roles(interaction)
 
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+    ) -> None:
+        await _report_component_error(interaction, error, detailed=False)
+
 
 class _AdminMenuView(discord.ui.View):
     """
@@ -326,6 +355,11 @@ class _AdminMenuView(discord.ui.View):
         except discord.HTTPException:
             # The ephemeral message may already be dismissed; nothing to disable.
             pass
+
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+    ) -> None:
+        await _report_component_error(interaction, error, detailed=True)
 
 
 class AutoRoleAddView(_AdminMenuView):
@@ -611,7 +645,14 @@ class RoleMenuEditorView(_AdminMenuView):
         )
 
 
-class RoleDescriptionModal(discord.ui.Modal, title="Describe role"):
+class _AdminModal(discord.ui.Modal):
+    """Base for editor modals: report failures to the admin instead of failing silently."""
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await _report_component_error(interaction, error, detailed=True)
+
+
+class RoleDescriptionModal(_AdminModal, title="Describe role"):
     """One-field modal for setting (or clearing) a role's line in a menu."""
 
     def __init__(self, editor: RoleMenuEditorView, role: discord.Role):
@@ -642,7 +683,7 @@ class RoleDescriptionModal(discord.ui.Modal, title="Describe role"):
         await self.editor.apply(interaction, note)
 
 
-class MenuTextModal(discord.ui.Modal, title="Edit role menu"):
+class MenuTextModal(_AdminModal, title="Edit role menu"):
     """Modal for a menu's embed title and intro text."""
 
     def __init__(self, editor: RoleMenuEditorView):

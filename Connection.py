@@ -55,12 +55,42 @@ class MyClient(Bot):
 
     async def setup_hook(self) -> None:
         # Runs once before the bot starts receiving events.
+        self.tree.error(self.on_app_command_error)
         if SYNC_GUILD_ID is not None:
             guild = discord.Object(id=SYNC_GUILD_ID)
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
         else:
             await self.tree.sync()
+
+    async def on_app_command_error(
+        self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError
+    ) -> None:
+        """
+        Log a failed slash command and tell the invoker what broke.
+
+        Without a reply Discord only shows "The application did not respond",
+        which hides the cause. Every active command is admin-only, so showing
+        the exception summary is safe and saves a trip to output.log.
+        """
+        # Cog interaction_checks have already replied with a permission message.
+        if isinstance(error, discord.app_commands.CheckFailure):
+            return
+        cause = getattr(error, "original", error)
+        name = interaction.command.qualified_name if interaction.command else "unknown"
+        logger.error("Unhandled error in /%s", name, exc_info=cause)
+        notice = (
+            f"Something went wrong running `/{name}`: `{type(cause).__name__}: {cause}`"[:1900]
+            + "\nFull details are in `output.log`."
+        )
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(notice, ephemeral=True)
+            else:
+                await interaction.response.send_message(notice, ephemeral=True)
+        except discord.HTTPException:
+            # Usually the 3-second response window already expired.
+            logger.exception("Could not report the error for /%s to the user", name)
 
     async def on_command_error(self, ctx, error):
         # Ignore CommandNotFound errors raised when a user tries to invoke a

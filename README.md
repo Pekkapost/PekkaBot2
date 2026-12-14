@@ -80,7 +80,7 @@ From the repo root:
 python Connection.py
 ```
 
-The bot logs to `output.log` in the launch directory.
+The bot logs to `output.log` in the launch directory. The file is overwritten on each launch. If a command or menu fails, the bot replies with a short ephemeral error, and the full traceback goes to `output.log`.
 
 ## 🎀 $\color{#fda2f5}{\textbf{Architecture}}$
 
