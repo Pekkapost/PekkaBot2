@@ -92,7 +92,8 @@ The bot logs to `output.log` in the launch directory. The file is overwritten on
 | [src/cogs/Reminders.py](src/cogs/Reminders.py) | `/reminder` slash command group for recurring weekly reminders. **Currently disabled** (see `DISABLED_COGS`). |
 | [src/cogs/Invite.py](src/cogs/Invite.py) | `/invite` slash command that returns the bot's OAuth2 invite link. |
 | [src/cogs/Roles.py](src/cogs/Roles.py) | `/rolemenu` and `/autorole` command groups, the reaction role menus and their editor, the reaction listeners, and the on-join listener that applies auto-roles. |
-| [data/](data/) | Auto-created at runtime. Holds `Reminders.json` (reminder schedules), `UserTimezones.json` (per-user default timezones), and `Roles.json` (per-server auto-roles and posted role menus). |
+| [src/cogs/Quiz.py](src/cogs/Quiz.py) | `/quiz` command group for admins, the answer buttons under each posted question, and `/scorecard` for everyone. |
+| [data/](data/) | Auto-created at runtime. Holds `Reminders.json` (reminder schedules), `UserTimezones.json` (per-user default timezones), `Roles.json` (per-server auto-roles and posted role menus), and `Quiz.json` (posted quiz questions and members' answers). |
 
 ## 🎀 $\color{#fda2f5}{\textbf{Adding a new cog}}$
 
@@ -123,7 +124,7 @@ To turn a cog off without deleting it, add its file name (without `.py`) to `DIS
 
 ## 🎀 $\color{#fda2f5}{\textbf{Commands}}$
 
-Every active slash command is **Administrator-only**: members without Administrator don't see the commands at all, and they can't be used in DMs. The bot also checks Administrator itself when a command runs, so changing a command's permissions in *Server Settings → Integrations* won't let non-admins use it. Members only react to the public role menus the commands post.
+Every active slash command except `/scorecard` is **Administrator-only**: members without Administrator don't see the commands at all, and they can't be used in DMs. The bot also checks Administrator itself when a command runs, so changing a command's permissions in *Server Settings → Integrations* won't let non-admins use it. Members only react to the public role menus and tap the quiz buttons the commands post.
 
 ### **Reminders (Manage Messages Permission)**
 
@@ -185,6 +186,34 @@ To change a role's emote, choose **Change a role's emote** in the editor. The po
 
 Menus posted by earlier versions of the bot update automatically when the bot starts. Dropdown menus switch to reactions with letter emotes, and any per-role descriptions are removed.
 
+### **Quiz (Administrator, plus `/scorecard` for everyone)**
+
+| Command | Description |
+|---|---|
+| `/quiz post [channel]` | Opens a pop-up with two boxes, one for the question with its options and one for the answer. You get a private preview, then **Post** or **Edit**. |
+| `/quiz reveal [question]` | Closes the question, marks the right option, and replies to it with the answer and your explanation. |
+| `/quiz results [question]` | Privately shows who picked which option. Leave `question` empty for everyone's score across revealed questions. |
+| `/scorecard` | For every member. Privately shows their own score and picks. Unrevealed questions show only what they picked, not whether it's right. |
+
+Paste the question with one option per line, lettered from A (2 to 10 options). The number is optional and becomes the title:
+
+```
+7. Meteofly has raised its Defense Level by 4. What happens when you land a crit?
+A) The crit is weakened like any hit
+B) The crit resets its Defense Level
+C) The crit ignores the raised Defense
+```
+
+The answer starts with the right letter, and anything after it is shown as the explanation:
+
+```
+7. C) The crit ignores the raised Defense. A crit did 2.7 times the damage of a normal hit.
+```
+
+Members tap a letter under the question. Only they see the confirmation, it doesn't say whether they're right, and they can change their pick until the reveal. Nothing posted publicly says what anyone picked; only admins can see that, through `/quiz results`.
+
+All answers are kept in `data/Quiz.json`. To cancel a question, delete its message before revealing it. Revealed questions keep counting even if their message is deleted.
+
 ### **Invite (Administrator)**
 
 | Command | Description |
@@ -205,6 +234,7 @@ Menus posted by earlier versions of the bot update automatically when the bot st
 - Built-in emoji names like `:fire:` are converted by the optional `emoji` package. If it isn't installed, the bot logs a warning at startup and built-in emoji have to be pasted instead. Its names mostly match Discord's, but a few differ, and skin-tone variants like `:thumbsup_tone2:` aren't recognised; paste those directly.
 - The emote dropdown lists up to 25 of this server's emotes, alphabetically. With more than that, type the emote's name (`:name:`) in the box instead.
 - The `/rolemenu create`, `/rolemenu edit`, and `/autorole add` menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
+- A quiz question deleted while the bot is offline still shows as open until an admin tries to reveal it, because the bot never hears about the deletion.
 - Auto-roles apply only to members who join *after* the role is added; existing members aren't backfilled. Bot accounts never receive auto-roles.
 - In servers with Membership Screening (rules acceptance), auto-roles are held until the new member accepts the rules.
 - If an auto-role or menu role is later moved above the bot's role or given moderator permissions, it's skipped (auto-roles log to `output.log`; `/autorole list` flags it). Deleted roles are removed from auto-roles and menus automatically; a posted menu keeps showing a deleted role's line and reaction until it's next edited.
