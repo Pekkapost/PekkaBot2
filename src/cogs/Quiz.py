@@ -1,20 +1,28 @@
 """
 Quiz cog — multiple-choice questions that members answer with one tap.
 
-Slash commands (all Administrator-only, and hidden from everyone else):
+Slash commands for admins (Administrator-only, and hidden from everyone else):
   /quiz post    — paste a question and its answer, preview, then post it
   /quiz reveal  — close a question and announce the right answer
   /quiz results — see who picked what, or everyone's score (ephemeral)
 
-Members don't need a command: every posted question has one button per option
-(A, B, C, …) under the embed. A tap is confirmed privately, without saying
-whether it's right, and can be changed until the answer is revealed.
+Slash command for everyone:
+  /scorecard    — see your own score and picks (ephemeral)
+
+Members don't need a command to answer: every posted question has one button
+per option (A, B, C, …) under the embed. A tap is confirmed privately, without
+saying whether it's right, and can be changed until the answer is revealed.
+
+**Privacy.** Nothing public says what anyone picked. Even a "2 of 2 got it
+right" count would give picks away in a small quiz, so the reveal has none.
+The score card never says whether a pick on an unrevealed question is right.
 
 **Persistent buttons.** Every question uses the same button ids, so one
 timeout-free `QuizView` registered in `cog_load` handles clicks on all of
 them after a restart. The question is looked up by the message id.
 
-Deleting a posted question in Discord also deletes its saved answers.
+Deleting a posted question in Discord cancels it if it wasn't revealed yet.
+Answers are kept on disk either way, and revealed questions still count.
 
 State is persisted in `data/Quiz.json`:
   {"questions": {"<message_id>": Question}}
@@ -54,6 +62,8 @@ class Question(QuizDraft):
     guild_id: int
     channel_id: int
     revealed: bool
+    # True once the posted message is gone.
+    deleted: bool
     # Member id → picked letter. Keyed by str because JSON object keys are always strings.
     answers: dict[str, str]
 
@@ -80,6 +90,9 @@ MAX_AUTOCOMPLETE_CHOICES = 25
 
 OPEN_FOOTER = "Tap a letter to answer. You can change it until the answer is revealed."
 REVEALED_FOOTER = "This question is closed."
+ANSWER_FOOTER = "Use /scorecard to privately see how you're doing."
+
+SCORECARD_COMMAND = "scorecard"
 
 # How long an unposted draft stays editable.
 DRAFT_TIMEOUT_SECONDS = 900
@@ -437,12 +450,14 @@ class Quiz(commands.Cog):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """
-        Hard-gate every slash command in this cog on Administrator.
+        Hard-gate every slash command in this cog except /scorecard on Administrator.
 
         Server owners can override default_permissions in Server Settings →
         Integrations; this is the server-side enforcement. It does not apply
         to autocomplete, which checks separately, or to the answer buttons.
         """
+        if interaction.command.qualified_name == SCORECARD_COMMAND:
+            return True
         if interaction.permissions.administrator:
             return True
         await interaction.response.send_message(
@@ -452,7 +467,7 @@ class Quiz(commands.Cog):
         return False
 
     # -----------------------------------------------------------------------
-    # Commands (/quiz)
+    # Admin commands (/quiz)
     # -----------------------------------------------------------------------
 
     quiz_group = app_commands.Group(
@@ -505,9 +520,10 @@ class Quiz(commands.Cog):
             reply = await self._announce_answer(int(question), record)
         except discord.NotFound:
             record["revealed"] = False
-            self._forget_questions({int(question)})
+            self._mark_deleted({int(question)})
             await interaction.followup.send(
-                "That question's message or channel was deleted, so I removed it.", ephemeral=True
+                "That question's message or channel was deleted, so it's cancelled.",
+                ephemeral=True,
             )
             return
         except discord.HTTPException as e:
@@ -550,18 +566,32 @@ class Quiz(commands.Cog):
         return self._question_choices(interaction, current, include_revealed=True)
 
     # -----------------------------------------------------------------------
+    # Member command (/scorecard)
+    # -----------------------------------------------------------------------
+
+    @app_commands.command(
+        name=SCORECARD_COMMAND, description="Privately see how you're doing in the quiz."
+    )
+    @app_commands.guild_only()
+    async def scorecard(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(
+            embed=self._scorecard_embed(interaction.guild_id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    # -----------------------------------------------------------------------
     # Event listeners
     # -----------------------------------------------------------------------
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
-        self._forget_questions({payload.message_id})
+        self._mark_deleted({payload.message_id})
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(
         self, payload: discord.RawBulkMessageDeleteEvent
     ) -> None:
-        self._forget_questions(payload.message_ids)
+        self._mark_deleted(payload.message_ids)
 
     # -----------------------------------------------------------------------
     # Private helpers
@@ -588,7 +618,7 @@ class Quiz(commands.Cog):
         for message_id, record in reversed(self.state["questions"].items()):
             if record["guild_id"] != interaction.guild_id:
                 continue
-            if record["revealed"] and not include_revealed:
+            if not include_revealed and (record["revealed"] or record["deleted"]):
                 continue
             label = " ".join(f"{_question_title(record)}: {record['text']}".split())
             if current.lower() in label.lower():
@@ -607,6 +637,7 @@ class Quiz(commands.Cog):
             "guild_id": channel.guild.id,
             "channel_id": channel.id,
             "revealed": False,
+            "deleted": False,
             "answers": {},
         }
         _save_state(self.state)
@@ -646,16 +677,18 @@ class Quiz(commands.Cog):
             description=_answer_text(record),
             colour=EMBED_COLOUR,
         )
-        total = len(record["answers"])
-        if total:
-            embed.set_footer(text=f"{_count_correct(record)} of {total} got it right.")
+        embed.set_footer(text=ANSWER_FOOTER)
         return await message.reply(embed=embed, mention_author=False)
 
     def _results_embed(self, record: Question) -> discord.Embed:
         """Who picked each option of one question."""
         embed = discord.Embed(
             title=f"{_question_title(record)}: results",
-            description=f"{len(record['answers'])} answered.",
+            description=(
+                f"{_count_correct(record)} of {len(record['answers'])} got it right."
+                if record["answers"]
+                else "Nobody has answered yet."
+            ),
             colour=EMBED_COLOUR,
         )
         for letter in LETTERS[:len(record["options"])]:
@@ -692,10 +725,53 @@ class Quiz(commands.Cog):
             colour=EMBED_COLOUR,
         )
 
-    def _forget_questions(self, message_ids: set[int]) -> None:
-        """Drop deleted questions and their answers."""
-        removed = [mid for mid in message_ids if self.state["questions"].pop(str(mid), None)]
-        if removed:
+    def _scorecard_embed(self, guild_id: int, user_id: int) -> discord.Embed:
+        """
+        One member's score and picks, newest question first.
+
+        Unrevealed questions show only the member's own pick, so the card
+        can't be used to find the right answer early.
+        """
+        lines = []
+        score = revealed_count = 0
+        for record in reversed(self.state["questions"].values()):
+            if record["guild_id"] != guild_id:
+                continue
+            title = _question_title(record)
+            pick = record["answers"].get(str(user_id))
+            if not record["revealed"]:
+                if pick and not record["deleted"]:
+                    lines.append(f"⏳ {title}: you picked **{pick}**, not revealed yet")
+                continue
+            revealed_count += 1
+            if pick == record["correct"]:
+                score += 1
+                lines.append(f"✅ {title}: you picked **{pick}**")
+            elif pick:
+                lines.append(
+                    f"❌ {title}: you picked **{pick}**, the answer was **{record['correct']}**"
+                )
+            else:
+                lines.append(f"➖ {title}: not answered")
+        if revealed_count:
+            summary = f"**{score} of {revealed_count}** right so far."
+        elif lines:
+            summary = "No answers have been revealed yet."
+        else:
+            summary = "You haven't answered any questions yet."
+        return discord.Embed(
+            title="Your score card",
+            description=_join_within([summary, "", *lines], "\n", MAX_EMBED_DESCRIPTION_LEN),
+            colour=EMBED_COLOUR,
+        )
+
+    def _mark_deleted(self, message_ids: set[int]) -> None:
+        """Flag questions whose message is gone; their answers stay on disk."""
+        questions = self.state["questions"]
+        gone = [questions[str(mid)] for mid in message_ids if str(mid) in questions]
+        for record in gone:
+            record["deleted"] = True
+        if gone:
             _save_state(self.state)
 
 

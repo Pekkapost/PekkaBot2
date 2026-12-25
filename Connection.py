@@ -70,8 +70,8 @@ class MyClient(Bot):
         Log a failed slash command and tell the invoker what broke.
 
         Without a reply Discord only shows "The application did not respond",
-        which hides the cause. Every active command is admin-only, so showing
-        the exception summary is safe and saves a trip to output.log.
+        which hides the cause. Admins also get the exception summary, which
+        saves a trip to output.log; members only hear that it failed.
         """
         # Cog interaction_checks have already replied with a permission message.
         if isinstance(error, discord.app_commands.CheckFailure):
@@ -82,6 +82,8 @@ class MyClient(Bot):
         notice = (
             f"Something went wrong running `/{name}`: `{type(cause).__name__}: {cause}`"[:1900]
             + "\nFull details are in `output.log`."
+            if interaction.permissions.administrator
+            else f"Something went wrong running `/{name}`. Please tell an admin."
         )
         try:
             if interaction.response.is_done():
