@@ -7,6 +7,7 @@ Slash commands for admins (Administrator-only, and hidden from everyone else):
   /quiz results — list every active and finished question with everyone's
                   score, or see who picked what on one of them (ephemeral)
   /quiz clear   — take questions off the /quiz results list
+  /quiz endtime — set when questions close and reveal themselves
 
 Slash command for everyone:
   /scorecard    — see your own score and picks (ephemeral)
@@ -22,6 +23,10 @@ The score card never says whether a pick on an unrevealed question is right.
 **Persistent buttons.** Every question uses the same button ids, so one
 timeout-free `QuizView` registered in `cog_load` handles clicks on all of
 them after a restart. The question is looked up by the message id.
+
+**End times.** Times are typed in Pacific time. Once a question's end passes,
+picks are refused and the `_end_due_questions` loop reveals it within
+CHECK_INTERVAL_SECONDS, or at startup if the bot was offline at the time.
 
 Deleting a posted question in Discord cancels it if it wasn't revealed yet.
 Answers are kept on disk either way, and revealed questions still count.
@@ -40,12 +45,13 @@ import logging
 import os
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TypedDict
+from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +65,8 @@ class QuizDraft(TypedDict):
     options: list[str]
     correct: str
     explanation: str
+    # Unix time at which the question closes and reveals itself.
+    ends_at: int | None
 
 
 class Question(QuizDraft):
@@ -107,6 +115,15 @@ SCORECARD_COMMAND = "scorecard"
 # How long an unposted draft stays editable.
 DRAFT_TIMEOUT_SECONDS = 900
 
+QUIZ_TIMEZONE = "America/Los_Angeles"
+CHECK_INTERVAL_SECONDS = 15
+# How long to wait before retrying an automatic reveal that failed.
+RETRY_SECONDS = 600
+# A date typed without a year means the next one, but only this far ahead;
+# otherwise a date that just passed would silently become next year's.
+MAX_DAYS_INTO_NEXT_YEAR = 183
+END_TIME_HINT = 'Pacific time, like "12/26 12am" or "9:30pm"'
+
 _NO_MENTIONS = discord.AllowedMentions.none()
 
 # "7. " or "7) " in front of a question or an answer.
@@ -115,6 +132,13 @@ _NUMBER_PATTERN = re.compile(r"\s*(\d{1,6})[.)]\s+")
 _OPTION_PATTERN = re.compile(rf"\s*([{LETTERS}])\s*[).:]\s*(.*)", re.IGNORECASE)
 # "C", "C) text", "C. text" or "C: text".
 _ANSWER_PATTERN = re.compile(rf"\s*([{LETTERS}])\s*(?:[).:]\s*(.*))?", re.IGNORECASE | re.DOTALL)
+# "12/26 12am", "12/26/2026 12:00 AM PST", "2026-12-26 00:00" or just "9:30pm".
+_END_TIME_PATTERN = re.compile(
+    r"(?:(?:(?P<month>\d{1,2})/(?P<day>\d{1,2})(?:/(?P<year>\d{4}))?"
+    r"|(?P<iso_year>\d{4})-(?P<iso_month>\d{1,2})-(?P<iso_day>\d{1,2})),?\s+)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<half>am|pm)?(?:\s*(?:pst|pdt|pt))?",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +160,62 @@ def _split_number(text: str) -> tuple[int | None, str]:
     if match is None:
         return None, text.strip()
     return int(match.group(1)), text[match.end():].strip()
+
+
+def _now() -> int:
+    return int(datetime.now(timezone.utc).timestamp())
+
+
+def _parse_end_time(raw: str, now: int) -> int:
+    """
+    Turn a typed Pacific time into a Unix time after `now`.
+
+    Without a date it means the next time the clock shows that hour. Raises
+    ValueError with a message for the admin when it's unreadable or past.
+    """
+    unreadable = ValueError(f"I couldn't read `{raw}` as a time. Use {END_TIME_HINT}.")
+    match = _END_TIME_PATTERN.fullmatch(raw.strip())
+    if match is None:
+        raise unreadable
+    hour, minute, half = int(match["hour"]), int(match["minute"] or 0), match["half"]
+    if half:
+        if not 1 <= hour <= 12:
+            raise unreadable
+        hour = hour % 12 + (12 if half.lower() == "pm" else 0)
+    elif match["minute"] is None:
+        raise ValueError(f"Add am or pm to `{raw}`, or write it like `21:00`.")
+    zone = ZoneInfo(QUIZ_TIMEZONE)
+    local_now = datetime.fromtimestamp(now, zone)
+    month = match["month"] or match["iso_month"]
+    day = match["day"] or match["iso_day"]
+    year = match["year"] or match["iso_year"]
+    try:
+        end = datetime(
+            int(year or local_now.year),
+            int(month or local_now.month),
+            int(day or local_now.day),
+            hour,
+            minute,
+            tzinfo=zone,
+        )
+        if end.timestamp() <= now and month is None:
+            end += timedelta(days=1)
+        elif end.timestamp() <= now and year is None:
+            next_year = end.replace(year=end.year + 1)
+            if next_year - local_now <= timedelta(days=MAX_DAYS_INTO_NEXT_YEAR):
+                end = next_year
+    except ValueError:
+        raise unreadable from None
+    if end.timestamp() <= now:
+        raise ValueError(f"`{raw}` has already passed (Pacific time).")
+    return int(end.timestamp())
+
+
+def _is_open(question: "Question") -> bool:
+    """True while members can still answer."""
+    return not question["revealed"] and (
+        question["ends_at"] is None or question["ends_at"] > _now()
+    )
 
 
 def _parse_draft(raw_question: str, raw_answer: str) -> QuizDraft:
@@ -192,6 +272,7 @@ def _parse_draft(raw_question: str, raw_answer: str) -> QuizDraft:
         "options": options,
         "correct": correct,
         "explanation": (match.group(2) or "").strip(),
+        "ends_at": None,
     }
 
 
@@ -205,6 +286,8 @@ def _question_embed(question: QuizDraft, revealed: bool = False) -> discord.Embe
     for letter, option in zip(LETTERS, question["options"]):
         mark = "✅ " if revealed and letter == question["correct"] else ""
         lines.append(f"{mark}**{letter})** {option}")
+    if question["ends_at"] is not None and not revealed:
+        lines += ["", f"Closes <t:{question['ends_at']}:f> (<t:{question['ends_at']}:R>)"]
     embed = discord.Embed(
         title=_question_title(question), description="\n".join(lines), colour=EMBED_COLOUR
     )
@@ -245,6 +328,8 @@ def _results_line(message_id: str, record: Question) -> str:
         title = f"[{title}]({url})"
     total = len(record["answers"])
     counts = f"{_count_correct(record)} of {total} right" if total else "no answers yet"
+    if record["ends_at"] is not None and not record["revealed"]:
+        counts += f", ends <t:{record['ends_at']}:f>"
     return f"- {title}: {snippet} ({counts})"
 
 
@@ -303,6 +388,7 @@ def _load_state() -> dict:
     data.setdefault("questions", {})
     for record in data["questions"].values():
         record.setdefault("cleared", False)
+        record.setdefault("ends_at", None)
     return data
 
 
@@ -368,12 +454,14 @@ class QuestionModal(discord.ui.Modal, title="New quiz question"):
         self,
         cog: "Quiz",
         channel: discord.TextChannel,
+        ends_at: int | None,
         raw_question: str | None = None,
         raw_answer: str | None = None,
     ):
         super().__init__(timeout=DRAFT_TIMEOUT_SECONDS)
         self.cog = cog
         self.channel = channel
+        self.ends_at = ends_at
         self.question_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
             default=raw_question,
@@ -401,6 +489,7 @@ class QuestionModal(discord.ui.Modal, title="New quiz question"):
         raw = (self.question_input.value, self.answer_input.value)
         try:
             draft = _parse_draft(*raw)
+            draft["ends_at"] = self.ends_at
         except ValueError as e:
             draft = None
             message = {"content": f"{e} Nothing was posted.", "embeds": []}
@@ -414,7 +503,7 @@ class QuestionModal(discord.ui.Modal, title="New quiz question"):
                 "content": f"Preview for {self.channel.mention}:",
                 "embeds": [_question_embed(draft), answer],
             }
-        view = DraftView(self.cog, self.channel, raw, draft)
+        view = DraftView(self.cog, self.channel, self.ends_at, raw, draft)
         # Editing reopens the pop-up from the preview, which is then updated in place.
         if interaction.message is not None:
             await interaction.response.edit_message(view=view, **message)
@@ -432,12 +521,14 @@ class DraftView(discord.ui.View):
         self,
         cog: "Quiz",
         channel: discord.TextChannel,
+        ends_at: int | None,
         raw: tuple[str, str],
         draft: QuizDraft | None,
     ):
         super().__init__(timeout=DRAFT_TIMEOUT_SECONDS)
         self.cog = cog
         self.channel = channel
+        self.ends_at = ends_at
         self.raw = raw
         self.draft = draft
         if draft is None:
@@ -451,26 +542,35 @@ class DraftView(discord.ui.View):
             return
         self.stop()
         await interaction.response.defer()
+        closing = "Use `/quiz reveal` when you want to close it and show the answer."
+        if self.draft["ends_at"] is not None:
+            if self.draft["ends_at"] > _now():
+                closing = f"It closes and shows the answer <t:{self.draft['ends_at']}:R>."
+            else:
+                self.draft["ends_at"] = None
+                closing = (
+                    "Its end time had already passed, so it has none. "
+                    "Set a new one with `/quiz endtime`."
+                )
         try:
             message = await self.cog._post_question(self.channel, self.draft)
         except discord.HTTPException as e:
             await interaction.edit_original_response(
                 content=f"Failed to post in {self.channel.mention}: {e}.",
-                view=DraftView(self.cog, self.channel, self.raw, self.draft),
+                view=DraftView(self.cog, self.channel, self.ends_at, self.raw, self.draft),
             )
             return
         await interaction.edit_original_response(
-            content=(
-                f"Posted: {message.jump_url}\n"
-                "Use `/quiz reveal` when you want to close it and show the answer."
-            ),
+            content=f"Posted: {message.jump_url}\n{closing}",
             embeds=[],
             view=None,
         )
 
     @discord.ui.button(label="Edit", style=discord.ButtonStyle.secondary)
     async def edit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.send_modal(QuestionModal(self.cog, self.channel, *self.raw))
+        await interaction.response.send_modal(
+            QuestionModal(self.cog, self.channel, self.ends_at, *self.raw)
+        )
 
     async def on_error(
         self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
@@ -488,9 +588,15 @@ class Quiz(commands.Cog):
     def __init__(self, client):
         self.client = client
         self.state = _load_state()
+        # Message id → Unix time before which a failed automatic reveal isn't retried.
+        self.retry_at: dict[str, int] = {}
 
     async def cog_load(self) -> None:
         self.client.add_view(QuizView(self, len(LETTERS)))
+        self._end_due_questions.start()
+
+    async def cog_unload(self) -> None:
+        self._end_due_questions.cancel()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """
@@ -522,9 +628,15 @@ class Quiz(commands.Cog):
     )
 
     @quiz_group.command(name="post", description="Write a quiz question and post it.")
-    @app_commands.describe(channel="Channel to post the question in")
+    @app_commands.describe(
+        channel="Channel to post the question in",
+        ends=f"Optional end time. {END_TIME_HINT}",
+    )
     async def quiz_post(
-        self, interaction: discord.Interaction, channel: discord.TextChannel
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        ends: str | None = None,
     ) -> None:
         """Check channel access, then open the pop-up for the question and answer."""
         bot_perms = channel.permissions_for(interaction.guild.me)
@@ -542,7 +654,12 @@ class Quiz(commands.Cog):
                 ephemeral=True,
             )
             return
-        await interaction.response.send_modal(QuestionModal(self, channel))
+        try:
+            ends_at = _parse_end_time(ends, _now()) if ends is not None else None
+        except ValueError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
+            return
+        await interaction.response.send_modal(QuestionModal(self, channel, ends_at))
 
     @quiz_group.command(name="reveal", description="Close a question and show the answer.")
     @app_commands.describe(question="The question to reveal")
@@ -557,30 +674,80 @@ class Quiz(commands.Cog):
                 "That answer was already revealed.", ephemeral=True
             )
             return
-        # Closed before the first await so no answer can slip in during the reveal.
-        record["revealed"] = True
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if record["revealed"]:
+            await interaction.followup.send("That answer was already revealed.", ephemeral=True)
+            return
         try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            reply = await self._announce_answer(int(question), record)
+            reply = await self._reveal(int(question), record)
         except discord.NotFound:
-            record["revealed"] = False
-            self._mark_deleted({int(question)})
             await interaction.followup.send(
                 "That question's message or channel was deleted, so it's cancelled.",
                 ephemeral=True,
             )
             return
         except discord.HTTPException as e:
-            record["revealed"] = False
             await interaction.followup.send(
                 f"Couldn't reveal the answer: {e}. Run the command again to retry.",
                 ephemeral=True,
             )
             return
-        # A question cleared while active is listed again now that it has a result.
-        record["cleared"] = False
-        _save_state(self.state)
         await interaction.followup.send(f"Revealed: {reply.jump_url}", ephemeral=True)
+
+    @quiz_group.command(name="endtime", description="Set when questions close and show the answer.")
+    @app_commands.describe(
+        time=f'{END_TIME_HINT}, or "off" to remove it',
+        question="Leave empty to set it for every active question",
+    )
+    async def quiz_endtime(
+        self, interaction: discord.Interaction, time: str, question: str | None = None
+    ) -> None:
+        """Set or remove the end time of one or all active questions, and show it on them."""
+        try:
+            ends_at = None if time.strip().lower() == "off" else _parse_end_time(time, _now())
+        except ValueError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
+            return
+        active = {
+            message_id: record for message_id, record in self.state["questions"].items()
+            if record["guild_id"] == interaction.guild_id
+            and _is_open(record)
+            and not record["deleted"]
+            and question in (None, message_id)
+        }
+        if not active:
+            await interaction.response.send_message(
+                "There's no active question to set that for.", ephemeral=True
+            )
+            return
+        # Saved before the slower message edits, so the end time holds even if those fail.
+        for record in active.values():
+            record["ends_at"] = ends_at
+        _save_state(self.state)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        failed = 0
+        for message_id, record in active.items():
+            if record["revealed"]:
+                continue
+            try:
+                message = await self._question_message(int(message_id), record)
+                await message.edit(embed=_question_embed(record))
+            except discord.NotFound:
+                self._mark_deleted({int(message_id)})
+            except discord.HTTPException:
+                failed += 1
+                logger.exception("Could not show the new end time on question %s", message_id)
+        remaining = sum(not record["deleted"] for record in active.values())
+        count = "1 active question" if remaining == 1 else f"{remaining} active questions"
+        if ends_at is None:
+            notice = f"Removed the end time from {count}. Close them with `/quiz reveal`."
+        else:
+            notice = (
+                f"{count} will close and show the answer at <t:{ends_at}:F> (<t:{ends_at}:R>)."
+            )
+        if failed:
+            notice += f"\nI couldn't update the text of {failed} posted message(s)."
+        await interaction.followup.send(notice, ephemeral=True)
 
     @quiz_group.command(name="results", description="List all questions, or see who answered what.")
     @app_commands.describe(question="Leave empty to list every active and finished question")
@@ -644,6 +811,12 @@ class Quiz(commands.Cog):
     ) -> list[app_commands.Choice[str]]:
         return self._question_choices(interaction, current, include_revealed=False)
 
+    @quiz_endtime.autocomplete("question")
+    async def _endtime_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return self._question_choices(interaction, current, include_revealed=False)
+
     @quiz_results.autocomplete("question")
     async def _results_autocomplete(
         self, interaction: discord.Interaction, current: str
@@ -671,6 +844,32 @@ class Quiz(commands.Cog):
             embed=self._scorecard_embed(interaction.guild_id, interaction.user.id),
             ephemeral=True,
         )
+
+    # -----------------------------------------------------------------------
+    # Background task
+    # -----------------------------------------------------------------------
+
+    @tasks.loop(seconds=CHECK_INTERVAL_SECONDS)
+    async def _end_due_questions(self) -> None:
+        """Reveal every question whose end time has passed, oldest first."""
+        now = _now()
+        for message_id, record in list(self.state["questions"].items()):
+            if record["revealed"] or record["deleted"] or _is_open(record):
+                continue
+            if self.retry_at.get(message_id, 0) > now:
+                continue
+            try:
+                await self._reveal(int(message_id), record)
+            except discord.NotFound:
+                logger.warning("Question %s was deleted before its end time", message_id)
+            except Exception:
+                # One failing question mustn't stop the loop or the others.
+                self.retry_at[message_id] = now + RETRY_SECONDS
+                logger.exception("Could not reveal question %s at its end time", message_id)
+
+    @_end_due_questions.before_loop
+    async def _before_end_due_questions(self) -> None:
+        await self.client.wait_until_ready()
 
     # -----------------------------------------------------------------------
     # Event listeners
@@ -749,7 +948,7 @@ class Quiz(commands.Cog):
         if record is None:
             return "This question is no longer active."
         previous = record["answers"].get(str(user_id))
-        if record["revealed"]:
+        if not _is_open(record):
             return "This question is closed." + (
                 f" Your answer was **{previous}**." if previous else ""
             )
@@ -758,16 +957,43 @@ class Quiz(commands.Cog):
             _save_state(self.state)
         return f"Your answer is **{letter}**. Tap another letter to change it."
 
+    async def _question_message(
+        self, message_id: int, record: Question
+    ) -> discord.PartialMessage:
+        """A handle for editing the posted question. Raises discord.HTTPException."""
+        channel = self.client.get_channel(record["channel_id"])
+        if channel is None:
+            channel = await self.client.fetch_channel(record["channel_id"])
+        return channel.get_partial_message(message_id)
+
+    async def _reveal(self, message_id: int, record: Question) -> discord.Message:
+        """
+        Close a question, announce its answer, and save that.
+
+        On failure the question goes back to unrevealed (and is cancelled if
+        its message is gone) and the error is raised.
+        """
+        # Closed before the first await so no answer or second reveal can slip in.
+        record["revealed"] = True
+        try:
+            reply = await self._announce_answer(message_id, record)
+        except Exception as e:
+            record["revealed"] = False
+            if isinstance(e, discord.NotFound):
+                self._mark_deleted({message_id})
+            raise
+        # A question cleared while active is listed again now that it has a result.
+        record["cleared"] = False
+        _save_state(self.state)
+        return reply
+
     async def _announce_answer(self, message_id: int, record: Question) -> discord.Message:
         """
         Close the posted question and reply to it with the answer.
 
         Safe to repeat if the reply fails. Raises discord.HTTPException.
         """
-        channel = self.client.get_channel(record["channel_id"])
-        if channel is None:
-            channel = await self.client.fetch_channel(record["channel_id"])
-        message = channel.get_partial_message(message_id)
+        message = await self._question_message(message_id, record)
         await message.edit(
             embed=_question_embed(record, revealed=True),
             view=QuizView(self, len(record["options"]), disabled=True),
