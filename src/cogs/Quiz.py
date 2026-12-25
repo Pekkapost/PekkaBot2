@@ -1,0 +1,703 @@
+"""
+Quiz cog — multiple-choice questions that members answer with one tap.
+
+Slash commands (all Administrator-only, and hidden from everyone else):
+  /quiz post    — paste a question and its answer, preview, then post it
+  /quiz reveal  — close a question and announce the right answer
+  /quiz results — see who picked what, or everyone's score (ephemeral)
+
+Members don't need a command: every posted question has one button per option
+(A, B, C, …) under the embed. A tap is confirmed privately, without saying
+whether it's right, and can be changed until the answer is revealed.
+
+**Persistent buttons.** Every question uses the same button ids, so one
+timeout-free `QuizView` registered in `cog_load` handles clicks on all of
+them after a restart. The question is looked up by the message id.
+
+Deleting a posted question in Discord also deletes its saved answers.
+
+State is persisted in `data/Quiz.json`:
+  {"questions": {"<message_id>": Question}}
+Writes are atomic (write-tmp + rename) and loads tolerate corrupted files by
+quarantining them and starting fresh.
+"""
+
+import json
+import logging
+import os
+import re
+from collections import Counter
+from datetime import datetime, timezone
+from typing import TypedDict
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+logger = logging.getLogger(__name__)
+
+
+class QuizDraft(TypedDict):
+    """A parsed question that hasn't been posted yet."""
+
+    number: int | None
+    text: str
+    # In letter order: options[0] is A, options[1] is B, and so on.
+    options: list[str]
+    correct: str
+    explanation: str
+
+
+class Question(QuizDraft):
+    """Shape of one posted question record, keyed by its message id."""
+
+    guild_id: int
+    channel_id: int
+    revealed: bool
+    # Member id → picked letter. Keyed by str because JSON object keys are always strings.
+    answers: dict[str, str]
+
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+_DATA_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "data")
+DATA_PATH = os.path.join(_DATA_DIR, "Quiz.json")
+
+EMBED_COLOUR = discord.Colour(0xFDA2F5)
+
+LETTERS = "ABCDEFGHIJ"
+MIN_OPTIONS = 2
+
+# Together with the option formatting these stay within Discord's 4096
+# embed-description limit.
+MAX_QUESTION_LEN = 3000
+MAX_ANSWER_LEN = 2000
+MAX_EMBED_FIELD_LEN = 1024
+MAX_EMBED_DESCRIPTION_LEN = 4096
+MAX_AUTOCOMPLETE_CHOICES = 25
+
+OPEN_FOOTER = "Tap a letter to answer. You can change it until the answer is revealed."
+REVEALED_FOOTER = "This question is closed."
+
+# How long an unposted draft stays editable.
+DRAFT_TIMEOUT_SECONDS = 900
+
+_NO_MENTIONS = discord.AllowedMentions.none()
+
+# "7. " or "7) " in front of a question or an answer.
+_NUMBER_PATTERN = re.compile(r"\s*(\d{1,6})[.)]\s+")
+# "A) text", "A. text" or "A: text" at the start of a line.
+_OPTION_PATTERN = re.compile(rf"\s*([{LETTERS}])\s*[).:]\s*(.*)", re.IGNORECASE)
+# "C", "C) text", "C. text" or "C: text".
+_ANSWER_PATTERN = re.compile(rf"\s*([{LETTERS}])\s*(?:[).:]\s*(.*))?", re.IGNORECASE | re.DOTALL)
+
+
+# ---------------------------------------------------------------------------
+# Generic helpers (no module-state dependencies)
+# ---------------------------------------------------------------------------
+
+def _atomic_write_json(path: str, payload: object) -> None:
+    """Write JSON to <path>.tmp, then os.replace it over the real file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp_path, path)
+
+
+def _split_number(text: str) -> tuple[int | None, str]:
+    """Split a leading `7. ` off `text`."""
+    match = _NUMBER_PATTERN.match(text)
+    if match is None:
+        return None, text.strip()
+    return int(match.group(1)), text[match.end():].strip()
+
+
+def _parse_draft(raw_question: str, raw_answer: str) -> QuizDraft:
+    """
+    Turn the two pasted texts into a question.
+
+    The question is free text followed by one option per line, lettered from
+    A. The answer is the right letter, optionally followed by an explanation.
+    Raises ValueError with a message for the admin when something is off.
+    """
+    number, question = _split_number(raw_question)
+    text_lines: list[str] = []
+    options: list[str] = []
+    for line in question.splitlines():
+        match = _OPTION_PATTERN.fullmatch(line)
+        letter = match.group(1).upper() if match else None
+        if letter and len(options) < len(LETTERS) and letter == LETTERS[len(options)]:
+            options.append(match.group(2).strip())
+        elif letter and options:
+            raise ValueError(
+                f"Option `{letter}` is out of order. Letter the options A, B, C, … "
+                "with one per line."
+            )
+        elif options:
+            options[-1] = f"{options[-1]}\n{line.strip()}".strip()
+        else:
+            text_lines.append(line)
+    text = "\n".join(text_lines).strip()
+    if not text:
+        raise ValueError("The question text is missing. Put it above option A.")
+    if len(options) < MIN_OPTIONS:
+        raise ValueError(
+            "I need at least two options, each on its own line, like `A) First option`."
+        )
+    if not all(options):
+        raise ValueError(f"Option `{LETTERS[options.index('')]}` has no text.")
+
+    answer_number, answer = _split_number(raw_answer)
+    if None not in (number, answer_number) and number != answer_number:
+        raise ValueError(
+            f"The question is number {number} but the answer is number {answer_number}."
+        )
+    match = _ANSWER_PATTERN.fullmatch(answer)
+    if match is None:
+        raise ValueError(
+            "The answer has to start with the right letter, like `C` or `C) Because…`."
+        )
+    correct = match.group(1).upper()
+    if correct not in LETTERS[:len(options)]:
+        raise ValueError(f"The answer is `{correct}`, but there is no option `{correct}`.")
+    return {
+        "number": number if number is not None else answer_number,
+        "text": text,
+        "options": options,
+        "correct": correct,
+        "explanation": (match.group(2) or "").strip(),
+    }
+
+
+def _question_title(question: QuizDraft) -> str:
+    return f"Question {question['number']}" if question["number"] is not None else "Quiz question"
+
+
+def _question_embed(question: QuizDraft, revealed: bool = False) -> discord.Embed:
+    """The public embed: the question, then one lettered line per option."""
+    lines = [question["text"], ""]
+    for letter, option in zip(LETTERS, question["options"]):
+        mark = "✅ " if revealed and letter == question["correct"] else ""
+        lines.append(f"{mark}**{letter})** {option}")
+    embed = discord.Embed(
+        title=_question_title(question), description="\n".join(lines), colour=EMBED_COLOUR
+    )
+    embed.set_footer(text=REVEALED_FOOTER if revealed else OPEN_FOOTER)
+    return embed
+
+
+def _answer_text(question: QuizDraft) -> str:
+    """The right letter and option, plus the explanation unless it already repeats the option."""
+    option = question["options"][LETTERS.index(question["correct"])]
+    explanation = question["explanation"]
+    if explanation.casefold().startswith(option.casefold()):
+        body = explanation
+    else:
+        body = f"{option}\n\n{explanation}".strip()
+    return f"**{question['correct']})** {body}"[:MAX_EMBED_DESCRIPTION_LEN]
+
+
+def _count_correct(question: Question) -> int:
+    return sum(letter == question["correct"] for letter in question["answers"].values())
+
+
+def _join_within(parts: list[str], separator: str, limit: int) -> str:
+    """Join as many `parts` as fit in `limit` characters, noting how many were left out."""
+    text = separator.join(parts)
+    shown = len(parts)
+    while len(text) > limit:
+        shown -= 1
+        text = separator.join([*parts[:shown], f"…and {len(parts) - shown} more"])
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Persistence (Quiz.json)
+# ---------------------------------------------------------------------------
+
+def _empty_state() -> dict:
+    return {"questions": {}}
+
+
+def _load_state() -> dict:
+    """
+    Read the persisted questions. Missing file → empty state. Corrupt file →
+    quarantined to Quiz.json.bad-<timestamp> and started fresh.
+    """
+    if not os.path.exists(DATA_PATH):
+        return _empty_state()
+    try:
+        with open(DATA_PATH) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise json.JSONDecodeError("not an object", "", 0)
+    except json.JSONDecodeError:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        bad_path = f"{DATA_PATH}.bad-{stamp}"
+        try:
+            os.replace(DATA_PATH, bad_path)
+            logger.error(
+                "Corrupted Quiz.json quarantined to %s; starting with empty state", bad_path
+            )
+        except OSError:
+            logger.exception("Could not quarantine corrupted %s", DATA_PATH)
+        return _empty_state()
+    data.setdefault("questions", {})
+    return data
+
+
+def _save_state(state: dict) -> None:
+    _atomic_write_json(DATA_PATH, state)
+
+
+# ---------------------------------------------------------------------------
+# Views and modals
+# ---------------------------------------------------------------------------
+
+async def _report_component_error(interaction: discord.Interaction, error: Exception) -> None:
+    """Log a failed button or pop-up and tell the user instead of failing silently."""
+    logger.error("Unhandled error in quiz interaction", exc_info=error)
+    notice = "Something went wrong with this quiz. Please try again or tell an admin."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(notice, ephemeral=True)
+        else:
+            await interaction.response.send_message(notice, ephemeral=True)
+    except discord.HTTPException:
+        logger.exception("Could not report a quiz error to the user")
+
+
+class QuizView(discord.ui.View):
+    """The public answer buttons. Never times out, so old questions keep working."""
+
+    def __init__(self, cog: "Quiz", option_count: int, disabled: bool = False):
+        super().__init__(timeout=None)
+        for letter in LETTERS[:option_count]:
+            self.add_item(AnswerButton(cog, letter, disabled))
+
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+    ) -> None:
+        await _report_component_error(interaction, error)
+
+
+class AnswerButton(discord.ui.Button):
+    """One letter under a question."""
+
+    def __init__(self, cog: "Quiz", letter: str, disabled: bool):
+        super().__init__(
+            label=letter,
+            style=discord.ButtonStyle.primary,
+            custom_id=f"quiz:answer:{letter}",
+            disabled=disabled,
+        )
+        self.cog = cog
+        self.letter = letter
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        notice = self.cog._record_answer(interaction.message.id, interaction.user.id, self.letter)
+        await interaction.response.send_message(
+            notice, ephemeral=True, allowed_mentions=_NO_MENTIONS
+        )
+
+
+class QuestionModal(discord.ui.Modal, title="New quiz question"):
+    """Two paste boxes: the question with its options, and the answer."""
+
+    def __init__(
+        self,
+        cog: "Quiz",
+        channel: discord.TextChannel,
+        raw_question: str | None = None,
+        raw_answer: str | None = None,
+    ):
+        super().__init__(timeout=DRAFT_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.channel = channel
+        self.question_input = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            default=raw_question,
+            placeholder="7. What happens?\nA) First option\nB) Second option\nC) Third option",
+            max_length=MAX_QUESTION_LEN,
+        )
+        self.answer_input = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            default=raw_answer,
+            placeholder="7. C) Third option. This is why…",
+            max_length=MAX_ANSWER_LEN,
+        )
+        self.add_item(discord.ui.Label(
+            text="Question and options",
+            description="One option per line, starting with A), B), C)…",
+            component=self.question_input,
+        ))
+        self.add_item(discord.ui.Label(
+            text="Answer",
+            description="The right letter, then an explanation if you want. Hidden until reveal.",
+            component=self.answer_input,
+        ))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw = (self.question_input.value, self.answer_input.value)
+        try:
+            draft = _parse_draft(*raw)
+        except ValueError as e:
+            draft = None
+            message = {"content": f"{e} Nothing was posted.", "embeds": []}
+        else:
+            answer = discord.Embed(
+                title="Answer (only you see this)",
+                description=_answer_text(draft),
+                colour=EMBED_COLOUR,
+            )
+            message = {
+                "content": f"Preview for {self.channel.mention}:",
+                "embeds": [_question_embed(draft), answer],
+            }
+        view = DraftView(self.cog, self.channel, raw, draft)
+        # Editing reopens the pop-up from the preview, which is then updated in place.
+        if interaction.message is not None:
+            await interaction.response.edit_message(view=view, **message)
+        else:
+            await interaction.response.send_message(view=view, ephemeral=True, **message)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await _report_component_error(interaction, error)
+
+
+class DraftView(discord.ui.View):
+    """Post/Edit buttons under the admin's private preview; Post is hidden for a bad draft."""
+
+    def __init__(
+        self,
+        cog: "Quiz",
+        channel: discord.TextChannel,
+        raw: tuple[str, str],
+        draft: QuizDraft | None,
+    ):
+        super().__init__(timeout=DRAFT_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.channel = channel
+        self.raw = raw
+        self.draft = draft
+        if draft is None:
+            self.remove_item(self.post)
+
+    @discord.ui.button(label="Post", style=discord.ButtonStyle.success)
+    async def post(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        # Stop first so a double click can't post the question twice.
+        if self.is_finished():
+            await interaction.response.defer()
+            return
+        self.stop()
+        await interaction.response.defer()
+        try:
+            message = await self.cog._post_question(self.channel, self.draft)
+        except discord.HTTPException as e:
+            await interaction.edit_original_response(
+                content=f"Failed to post in {self.channel.mention}: {e}.",
+                view=DraftView(self.cog, self.channel, self.raw, self.draft),
+            )
+            return
+        await interaction.edit_original_response(
+            content=(
+                f"Posted: {message.jump_url}\n"
+                "Use `/quiz reveal` when you want to close it and show the answer."
+            ),
+            embeds=[],
+            view=None,
+        )
+
+    @discord.ui.button(label="Edit", style=discord.ButtonStyle.secondary)
+    async def edit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(QuestionModal(self.cog, self.channel, *self.raw))
+
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+    ) -> None:
+        await _report_component_error(interaction, error)
+
+
+# ---------------------------------------------------------------------------
+# Cog
+# ---------------------------------------------------------------------------
+
+class Quiz(commands.Cog):
+    """Cog for posting quiz questions, collecting answers, and revealing results."""
+
+    def __init__(self, client):
+        self.client = client
+        self.state = _load_state()
+
+    async def cog_load(self) -> None:
+        self.client.add_view(QuizView(self, len(LETTERS)))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """
+        Hard-gate every slash command in this cog on Administrator.
+
+        Server owners can override default_permissions in Server Settings →
+        Integrations; this is the server-side enforcement. It does not apply
+        to autocomplete, which checks separately, or to the answer buttons.
+        """
+        if interaction.permissions.administrator:
+            return True
+        await interaction.response.send_message(
+            "You need the **Administrator** permission to use quiz commands.",
+            ephemeral=True,
+        )
+        return False
+
+    # -----------------------------------------------------------------------
+    # Commands (/quiz)
+    # -----------------------------------------------------------------------
+
+    quiz_group = app_commands.Group(
+        name="quiz",
+        description="Post quiz questions and reveal their answers.",
+        default_permissions=discord.Permissions(administrator=True),
+        guild_only=True,
+    )
+
+    @quiz_group.command(name="post", description="Write a quiz question and post it.")
+    @app_commands.describe(channel="Channel to post the question in")
+    async def quiz_post(
+        self, interaction: discord.Interaction, channel: discord.TextChannel
+    ) -> None:
+        """Check channel access, then open the pop-up for the question and answer."""
+        bot_perms = channel.permissions_for(interaction.guild.me)
+        needed = {
+            "View Channel": bot_perms.view_channel,
+            "Send Messages": bot_perms.send_messages,
+            "Embed Links": bot_perms.embed_links,
+            "Read Message History": bot_perms.read_message_history,
+        }
+        missing = [name for name, granted in needed.items() if not granted]
+        if missing:
+            await interaction.response.send_message(
+                f"I need {', '.join(f'**{name}**' for name in missing)} in "
+                f"{channel.mention} to run a quiz there.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(QuestionModal(self, channel))
+
+    @quiz_group.command(name="reveal", description="Close a question and show the answer.")
+    @app_commands.describe(question="The question to reveal")
+    async def quiz_reveal(self, interaction: discord.Interaction, question: str) -> None:
+        """Mark the posted question as closed and reply to it with the answer."""
+        record = self._find_question(interaction.guild_id, question)
+        if record is None:
+            await self._send_not_found(interaction)
+            return
+        if record["revealed"]:
+            await interaction.response.send_message(
+                "That answer was already revealed.", ephemeral=True
+            )
+            return
+        # Closed before the first await so no answer can slip in during the reveal.
+        record["revealed"] = True
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            reply = await self._announce_answer(int(question), record)
+        except discord.NotFound:
+            record["revealed"] = False
+            self._forget_questions({int(question)})
+            await interaction.followup.send(
+                "That question's message or channel was deleted, so I removed it.", ephemeral=True
+            )
+            return
+        except discord.HTTPException as e:
+            record["revealed"] = False
+            await interaction.followup.send(
+                f"Couldn't reveal the answer: {e}. Run the command again to retry.",
+                ephemeral=True,
+            )
+            return
+        _save_state(self.state)
+        await interaction.followup.send(f"Revealed: {reply.jump_url}", ephemeral=True)
+
+    @quiz_group.command(name="results", description="See who answered what, or all scores.")
+    @app_commands.describe(question="Leave empty for everyone's score on revealed questions")
+    async def quiz_results(
+        self, interaction: discord.Interaction, question: str | None = None
+    ) -> None:
+        if question is None:
+            embed = self._scores_embed(interaction.guild_id)
+        else:
+            record = self._find_question(interaction.guild_id, question)
+            if record is None:
+                await self._send_not_found(interaction)
+                return
+            embed = self._results_embed(record)
+        await interaction.response.send_message(
+            embed=embed, ephemeral=True, allowed_mentions=_NO_MENTIONS
+        )
+
+    @quiz_reveal.autocomplete("question")
+    async def _reveal_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return self._question_choices(interaction, current, include_revealed=False)
+
+    @quiz_results.autocomplete("question")
+    async def _results_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return self._question_choices(interaction, current, include_revealed=True)
+
+    # -----------------------------------------------------------------------
+    # Event listeners
+    # -----------------------------------------------------------------------
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        self._forget_questions({payload.message_id})
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(
+        self, payload: discord.RawBulkMessageDeleteEvent
+    ) -> None:
+        self._forget_questions(payload.message_ids)
+
+    # -----------------------------------------------------------------------
+    # Private helpers
+    # -----------------------------------------------------------------------
+
+    def _find_question(self, guild_id: int, message_id: str) -> Question | None:
+        """The question picked via autocomplete, unless it belongs to another server."""
+        record = self.state["questions"].get(message_id)
+        return record if record is not None and record["guild_id"] == guild_id else None
+
+    async def _send_not_found(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(
+            "No question found. Pick one from the suggestions.", ephemeral=True
+        )
+
+    def _question_choices(
+        self, interaction: discord.Interaction, current: str, include_revealed: bool
+    ) -> list[app_commands.Choice[str]]:
+        """Autocomplete suggestions, newest question first."""
+        # Autocomplete bypasses interaction_check, so gate it here too.
+        if not interaction.permissions.administrator:
+            return []
+        choices = []
+        for message_id, record in reversed(self.state["questions"].items()):
+            if record["guild_id"] != interaction.guild_id:
+                continue
+            if record["revealed"] and not include_revealed:
+                continue
+            label = " ".join(f"{_question_title(record)}: {record['text']}".split())
+            if current.lower() in label.lower():
+                choices.append(app_commands.Choice(name=label[:100], value=message_id))
+        return choices[:MAX_AUTOCOMPLETE_CHOICES]
+
+    async def _post_question(
+        self, channel: discord.TextChannel, draft: QuizDraft
+    ) -> discord.Message:
+        """Post `draft` publicly and start accepting answers."""
+        message = await channel.send(
+            embed=_question_embed(draft), view=QuizView(self, len(draft["options"]))
+        )
+        self.state["questions"][str(message.id)] = {
+            **draft,
+            "guild_id": channel.guild.id,
+            "channel_id": channel.id,
+            "revealed": False,
+            "answers": {},
+        }
+        _save_state(self.state)
+        return message
+
+    def _record_answer(self, message_id: int, user_id: int, letter: str) -> str:
+        """Save a member's pick and return the private confirmation to show them."""
+        record = self.state["questions"].get(str(message_id))
+        if record is None:
+            return "This question is no longer active."
+        previous = record["answers"].get(str(user_id))
+        if record["revealed"]:
+            return "This question is closed." + (
+                f" Your answer was **{previous}**." if previous else ""
+            )
+        if letter != previous:
+            record["answers"][str(user_id)] = letter
+            _save_state(self.state)
+        return f"Your answer is **{letter}**. Tap another letter to change it."
+
+    async def _announce_answer(self, message_id: int, record: Question) -> discord.Message:
+        """
+        Close the posted question and reply to it with the answer.
+
+        Safe to repeat if the reply fails. Raises discord.HTTPException.
+        """
+        channel = self.client.get_channel(record["channel_id"])
+        if channel is None:
+            channel = await self.client.fetch_channel(record["channel_id"])
+        message = channel.get_partial_message(message_id)
+        await message.edit(
+            embed=_question_embed(record, revealed=True),
+            view=QuizView(self, len(record["options"]), disabled=True),
+        )
+        embed = discord.Embed(
+            title=f"{_question_title(record)}: answer",
+            description=_answer_text(record),
+            colour=EMBED_COLOUR,
+        )
+        total = len(record["answers"])
+        if total:
+            embed.set_footer(text=f"{_count_correct(record)} of {total} got it right.")
+        return await message.reply(embed=embed, mention_author=False)
+
+    def _results_embed(self, record: Question) -> discord.Embed:
+        """Who picked each option of one question."""
+        embed = discord.Embed(
+            title=f"{_question_title(record)}: results",
+            description=f"{len(record['answers'])} answered.",
+            colour=EMBED_COLOUR,
+        )
+        for letter in LETTERS[:len(record["options"])]:
+            members = [
+                f"<@{user_id}>" for user_id, pick in record["answers"].items() if pick == letter
+            ]
+            mark = " ✅" if letter == record["correct"] else ""
+            embed.add_field(
+                name=f"{letter}{mark} ({len(members)})",
+                value=_join_within(members, ", ", MAX_EMBED_FIELD_LEN) or "Nobody",
+                inline=False,
+            )
+        return embed
+
+    def _scores_embed(self, guild_id: int) -> discord.Embed:
+        """Everyone's number of right answers across the server's revealed questions."""
+        revealed = [
+            record for record in self.state["questions"].values()
+            if record["guild_id"] == guild_id and record["revealed"]
+        ]
+        scores: Counter[str] = Counter()
+        for record in revealed:
+            for user_id, pick in record["answers"].items():
+                scores[user_id] += pick == record["correct"]
+        lines = [
+            f"<@{user_id}>: {score} of {len(revealed)}" for user_id, score in scores.most_common()
+        ]
+        return discord.Embed(
+            title="Quiz scores",
+            description=(
+                _join_within(lines, "\n", MAX_EMBED_DESCRIPTION_LEN)
+                or "No answers on revealed questions yet."
+            ),
+            colour=EMBED_COLOUR,
+        )
+
+    def _forget_questions(self, message_ids: set[int]) -> None:
+        """Drop deleted questions and their answers."""
+        removed = [mid for mid in message_ids if self.state["questions"].pop(str(mid), None)]
+        if removed:
+            _save_state(self.state)
+
+
+async def setup(client):
+    await client.add_cog(Quiz(client))
