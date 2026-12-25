@@ -192,7 +192,8 @@ Menus posted by earlier versions of the bot update automatically when the bot st
 |---|---|
 | `/quiz post [channel]` | Opens a pop-up with two boxes, one for the question with its options and one for the answer. You get a private preview, then **Post** or **Edit**. |
 | `/quiz reveal [question]` | Closes the question, marks the right option, and replies to it with the answer and your explanation. |
-| `/quiz results [question]` | Privately shows who picked which option. Leave `question` empty for everyone's score across revealed questions. |
+| `/quiz results [question]` | Leave `question` empty to privately list every active and finished question, with answer counts and everyone's score on the finished ones. Pick a question to see who chose which option. |
+| `/quiz clear [question]` | Takes one question, or all of them if left empty, off the `/quiz results` list and its scores. Nothing is deleted: answers and `/scorecard` are unaffected. An active question can still be answered, and is listed again when you reveal it. |
 | `/scorecard` | For every member. Privately shows their own score and picks. Unrevealed questions show only what they picked, not whether it's right. |
 
 Paste the question with one option per line, lettered from A (2 to 10 options). The number is optional and becomes the title:

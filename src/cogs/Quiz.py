@@ -4,7 +4,9 @@ Quiz cog — multiple-choice questions that members answer with one tap.
 Slash commands for admins (Administrator-only, and hidden from everyone else):
   /quiz post    — paste a question and its answer, preview, then post it
   /quiz reveal  — close a question and announce the right answer
-  /quiz results — see who picked what, or everyone's score (ephemeral)
+  /quiz results — list every active and finished question with everyone's
+                  score, or see who picked what on one of them (ephemeral)
+  /quiz clear   — take questions off the /quiz results list
 
 Slash command for everyone:
   /scorecard    — see your own score and picks (ephemeral)
@@ -23,6 +25,9 @@ them after a restart. The question is looked up by the message id.
 
 Deleting a posted question in Discord cancels it if it wasn't revealed yet.
 Answers are kept on disk either way, and revealed questions still count.
+Clearing only hides a question from the `/quiz results` list and its scores:
+an active one can still be answered and revealed (which lists it again), and
+score cards keep counting it.
 
 State is persisted in `data/Quiz.json`:
   {"questions": {"<message_id>": Question}}
@@ -64,6 +69,8 @@ class Question(QuizDraft):
     revealed: bool
     # True once the posted message is gone.
     deleted: bool
+    # True once an admin took it off the /quiz results list.
+    cleared: bool
     # Member id → picked letter. Keyed by str because JSON object keys are always strings.
     answers: dict[str, str]
 
@@ -86,6 +93,9 @@ MAX_QUESTION_LEN = 3000
 MAX_ANSWER_LEN = 2000
 MAX_EMBED_FIELD_LEN = 1024
 MAX_EMBED_DESCRIPTION_LEN = 4096
+# One list page and the scores share a message, whose embeds may total 6000 characters.
+MAX_RESULTS_PAGE_LEN = 1800
+MAX_SNIPPET_LEN = 60
 MAX_AUTOCOMPLETE_CHOICES = 25
 
 OPEN_FOOTER = "Tap a letter to answer. You can change it until the answer is revealed."
@@ -217,6 +227,38 @@ def _count_correct(question: Question) -> int:
     return sum(letter == question["correct"] for letter in question["answers"].values())
 
 
+def _is_listed(record: Question) -> bool:
+    """True if /quiz results shows this question: not cleared, and not cancelled by deletion."""
+    return not record["cleared"] and (record["revealed"] or not record["deleted"])
+
+
+def _results_line(message_id: str, record: Question) -> str:
+    """One /quiz results line: a link, the start of the question, and the answer counts."""
+    snippet = " ".join(record["text"].split())
+    if len(snippet) > MAX_SNIPPET_LEN:
+        snippet = snippet[:MAX_SNIPPET_LEN - 1].rstrip() + "…"
+    title = _question_title(record)
+    if not record["deleted"]:
+        url = (
+            f"https://discord.com/channels/{record['guild_id']}/{record['channel_id']}/{message_id}"
+        )
+        title = f"[{title}]({url})"
+    total = len(record["answers"])
+    counts = f"{_count_correct(record)} of {total} right" if total else "no answers yet"
+    return f"- {title}: {snippet} ({counts})"
+
+
+def _split_pages(lines: list[str], limit: int) -> list[str]:
+    """Group `lines` into newline-joined pages of at most `limit` characters each."""
+    pages: list[str] = []
+    for line in lines:
+        if pages and len(pages[-1]) + 1 + len(line) <= limit:
+            pages[-1] += f"\n{line}"
+        else:
+            pages.append(line)
+    return pages
+
+
 def _join_within(parts: list[str], separator: str, limit: int) -> str:
     """Join as many `parts` as fit in `limit` characters, noting how many were left out."""
     text = separator.join(parts)
@@ -259,6 +301,8 @@ def _load_state() -> dict:
             logger.exception("Could not quarantine corrupted %s", DATA_PATH)
         return _empty_state()
     data.setdefault("questions", {})
+    for record in data["questions"].values():
+        record.setdefault("cleared", False)
     return data
 
 
@@ -533,25 +577,66 @@ class Quiz(commands.Cog):
                 ephemeral=True,
             )
             return
+        # A question cleared while active is listed again now that it has a result.
+        record["cleared"] = False
         _save_state(self.state)
         await interaction.followup.send(f"Revealed: {reply.jump_url}", ephemeral=True)
 
-    @quiz_group.command(name="results", description="See who answered what, or all scores.")
-    @app_commands.describe(question="Leave empty for everyone's score on revealed questions")
+    @quiz_group.command(name="results", description="List all questions, or see who answered what.")
+    @app_commands.describe(question="Leave empty to list every active and finished question")
     async def quiz_results(
         self, interaction: discord.Interaction, question: str | None = None
     ) -> None:
+        if question is not None:
+            record = self._find_question(interaction.guild_id, question)
+            if record is None:
+                await self._send_not_found(interaction)
+                return
+            await interaction.response.send_message(
+                embed=self._results_embed(record), ephemeral=True, allowed_mentions=_NO_MENTIONS
+            )
+            return
+        first_page, *more_pages = self._overview_embeds(interaction.guild_id)
+        await interaction.response.send_message(
+            embeds=[self._scores_embed(interaction.guild_id), first_page],
+            ephemeral=True,
+            allowed_mentions=_NO_MENTIONS,
+        )
+        for page in more_pages:
+            await interaction.followup.send(
+                embed=page, ephemeral=True, allowed_mentions=_NO_MENTIONS
+            )
+
+    @quiz_group.command(name="clear", description="Clear the /quiz results list.")
+    @app_commands.describe(question="Leave empty to clear every question from the list")
+    async def quiz_clear(
+        self, interaction: discord.Interaction, question: str | None = None
+    ) -> None:
+        """Hide one or all listed questions from /quiz results without deleting anything."""
         if question is None:
-            embed = self._scores_embed(interaction.guild_id)
+            records = [record for _, record in self._listed_questions(interaction.guild_id)]
         else:
             record = self._find_question(interaction.guild_id, question)
             if record is None:
                 await self._send_not_found(interaction)
                 return
-            embed = self._results_embed(record)
-        await interaction.response.send_message(
-            embed=embed, ephemeral=True, allowed_mentions=_NO_MENTIONS
-        )
+            records = [record] if _is_listed(record) else []
+        if not records:
+            await interaction.response.send_message(
+                "There's nothing to clear from `/quiz results`.", ephemeral=True
+            )
+            return
+        for record in records:
+            record["cleared"] = True
+        _save_state(self.state)
+        count = "1 question" if len(records) == 1 else f"{len(records)} questions"
+        notice = f"Cleared {count} from `/quiz results`. Answers and score cards are kept."
+        if any(not record["revealed"] for record in records):
+            notice += (
+                " Active questions can still be answered, and come back to the list "
+                "when you reveal them."
+            )
+        await interaction.response.send_message(notice, ephemeral=True)
 
     @quiz_reveal.autocomplete("question")
     async def _reveal_autocomplete(
@@ -564,6 +649,14 @@ class Quiz(commands.Cog):
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         return self._question_choices(interaction, current, include_revealed=True)
+
+    @quiz_clear.autocomplete("question")
+    async def _clear_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return self._question_choices(
+            interaction, current, include_revealed=True, listed_only=True
+        )
 
     # -----------------------------------------------------------------------
     # Member command (/scorecard)
@@ -608,7 +701,11 @@ class Quiz(commands.Cog):
         )
 
     def _question_choices(
-        self, interaction: discord.Interaction, current: str, include_revealed: bool
+        self,
+        interaction: discord.Interaction,
+        current: str,
+        include_revealed: bool,
+        listed_only: bool = False,
     ) -> list[app_commands.Choice[str]]:
         """Autocomplete suggestions, newest question first."""
         # Autocomplete bypasses interaction_check, so gate it here too.
@@ -619,6 +716,8 @@ class Quiz(commands.Cog):
             if record["guild_id"] != interaction.guild_id:
                 continue
             if not include_revealed and (record["revealed"] or record["deleted"]):
+                continue
+            if listed_only and not _is_listed(record):
                 continue
             label = " ".join(f"{_question_title(record)}: {record['text']}".split())
             if current.lower() in label.lower():
@@ -638,6 +737,7 @@ class Quiz(commands.Cog):
             "channel_id": channel.id,
             "revealed": False,
             "deleted": False,
+            "cleared": False,
             "answers": {},
         }
         _save_state(self.state)
@@ -703,11 +803,34 @@ class Quiz(commands.Cog):
             )
         return embed
 
+    def _listed_questions(self, guild_id: int) -> list[tuple[str, Question]]:
+        """The server's questions that /quiz results shows, oldest first."""
+        return [
+            (message_id, record) for message_id, record in self.state["questions"].items()
+            if record["guild_id"] == guild_id and _is_listed(record)
+        ]
+
+    def _overview_embeds(self, guild_id: int) -> list[discord.Embed]:
+        """Every listed question, active ones first, split over as many embeds as needed."""
+        active: list[str] = []
+        finished: list[str] = []
+        for message_id, record in self._listed_questions(guild_id):
+            (finished if record["revealed"] else active).append(_results_line(message_id, record))
+        lines = [
+            f"**Active ({len(active)})**",
+            *(active or ["None"]),
+            f"**Finished ({len(finished)})**",
+            *(finished or ["None"]),
+        ]
+        return [
+            discord.Embed(title="Quiz questions", description=page, colour=EMBED_COLOUR)
+            for page in _split_pages(lines, MAX_RESULTS_PAGE_LEN)
+        ]
+
     def _scores_embed(self, guild_id: int) -> discord.Embed:
-        """Everyone's number of right answers across the server's revealed questions."""
+        """Everyone's number of right answers across the listed finished questions."""
         revealed = [
-            record for record in self.state["questions"].values()
-            if record["guild_id"] == guild_id and record["revealed"]
+            record for _, record in self._listed_questions(guild_id) if record["revealed"]
         ]
         scores: Counter[str] = Counter()
         for record in revealed:
@@ -720,7 +843,7 @@ class Quiz(commands.Cog):
             title="Quiz scores",
             description=(
                 _join_within(lines, "\n", MAX_EMBED_DESCRIPTION_LEN)
-                or "No answers on revealed questions yet."
+                or "No answers on finished questions yet."
             ),
             colour=EMBED_COLOUR,
         )
