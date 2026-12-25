@@ -190,9 +190,12 @@ Menus posted by earlier versions of the bot update automatically when the bot st
 
 | Command | Description |
 |---|---|
-| `/quiz post [channel]` | Opens a pop-up with two boxes, one for the question with its options and one for the answer. You get a private preview, then **Post** or **Edit**. |
+| `/quiz post [channel] [starts] [ends]` | `starts` is when the question appears: leave it empty for now, type a time, or pick **After the last question ends**. `ends` is when it closes: the next 12am Pacific after it starts by default, a time you type, or `off`. Opens a pop-up with two boxes, one for the question with its options and one for the answer. You get a private preview, then **Post** (or **Schedule**) or **Edit**. |
+| `/quiz cancel [question]` | Drops a scheduled question before it's posted, and shows you its text. |
 | `/quiz reveal [question]` | Closes the question, marks the right option, and replies to it with the answer and your explanation. |
-| `/quiz results [question]` | Privately shows who picked which option. Leave `question` empty for everyone's score across revealed questions. |
+| `/quiz endtime [time] [question]` | Sets when questions close and reveal their answer on their own. Leave `question` empty to set it for every active question. `time` is Pacific time, like `12/26 12am`, `2026-12-26 00:00` or `9:30pm` (the next one); `off` removes it. The posted questions show the end time. |
+| `/quiz results [question]` | Leave `question` empty to privately list every scheduled, active and finished question, with answer counts and everyone's score on the finished ones. Pick a question to see who chose which option. |
+| `/quiz clear [question]` | Takes one question, or all of them if left empty, off the `/quiz results` list and its scores. Nothing is deleted: answers and `/scorecard` are unaffected. An active question can still be answered, and is listed again when you reveal it. |
 | `/scorecard` | For every member. Privately shows their own score and picks. Unrevealed questions show only what they picked, not whether it's right. |
 
 Paste the question with one option per line, lettered from A (2 to 10 options). The number is optional and becomes the title:
@@ -234,6 +237,8 @@ All answers are kept in `data/Quiz.json`. To cancel a question, delete its messa
 - Built-in emoji names like `:fire:` are converted by the optional `emoji` package. If it isn't installed, the bot logs a warning at startup and built-in emoji have to be pasted instead. Its names mostly match Discord's, but a few differ, and skin-tone variants like `:thumbsup_tone2:` aren't recognised; paste those directly.
 - The emote dropdown lists up to 25 of this server's emotes, alphabetically. With more than that, type the emote's name (`:name:`) in the box instead.
 - The `/rolemenu create`, `/rolemenu edit`, and `/autorole add` menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
+- If the bot is offline when a quiz question should end or start, it catches up once it's back online. If an automatic reveal or post fails, it retries every 10 minutes (`RETRY_SECONDS`).
+- **After the last question ends** is turned into a fixed time when you pick it. If you later change that question's end time or reveal it early, the scheduled question still appears at the original time.
 - A quiz question deleted while the bot is offline still shows as open until an admin tries to reveal it, because the bot never hears about the deletion.
 - Auto-roles apply only to members who join *after* the role is added; existing members aren't backfilled. Bot accounts never receive auto-roles.
 - In servers with Membership Screening (rules acceptance), auto-roles are held until the new member accepts the rules.
