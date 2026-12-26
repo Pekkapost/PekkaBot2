@@ -123,7 +123,7 @@ To turn a cog off without deleting it, add its file name (without `.py`) to `DIS
 
 ## 🎀 $\color{#fda2f5}{\textbf{Commands}}$
 
-Every active slash command except `/scorecard` is **Administrator-only**: members without Administrator don't see the commands at all, and they can't be used in DMs. The bot also checks Administrator itself when a command runs, so changing a command's permissions in *Server Settings → Integrations* won't let non-admins use it. Members only react to the public role menus and tap the quiz buttons the commands post.
+Every active slash command except `/scorecard` is **Administrator-only**: members without Administrator don't see the commands at all, and they can't be used in DMs. The bot also checks Administrator itself when a command runs, so changing a command's permissions in *Server Settings → Integrations* won't let non-admins use it. The one exception is `QUIZ_ADMIN_IDS`, described under **Quiz** below. Members only react to the public role menus and tap the quiz buttons the commands post.
 
 ### **Roles (Administrator)**
 
@@ -166,6 +166,8 @@ To change a role's emote, choose **Change a role's emote** in the editor. The po
 | `/quiz results [question]` | Leave `question` empty to privately list every scheduled, active and finished question, with answer counts and everyone's score on the finished ones. Pick a question to see who chose which option. |
 | `/quiz clear [question]` | Takes one question, or all of them if left empty, off the `/quiz results` list and its scores. Nothing is deleted: answers and `/scorecard` are unaffected. An active question can still be answered, and is listed again when you reveal it. |
 | `/scorecard` | For every member. Privately shows their own score and picks. Unrevealed questions show only what they picked, not whether it's right. |
+
+To let someone without Administrator run the `/quiz` commands, add their Discord user id to `config/BotConstants.py` as `QUIZ_ADMIN_IDS = {123456789012345678}` and restart the bot. Discord still hides `/quiz` from them until you also add them under *Server Settings → Integrations → [Your Bot] → /quiz*.
 
 Paste the question with one option per line, lettered from A (2 to 10 options). The number is optional and becomes the title:
 

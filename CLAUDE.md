@@ -10,7 +10,7 @@ This is a separate bot from PekkaBot (Java), with its own Discord account and re
 - **Keep the token private.** Don't open, print, copy or commit `config/BotConstants.py`. The README lists its fields.
 - **Leave `data/` alone.** It holds live member data. The code that loads and saves it shows its format. When that format changes, keep old files loading.
 - **Quiz answers are private.** Members must never see what someone else picked. Admins can, through `/quiz results`.
-- **Commands are admin-only** unless the person asks otherwise. `/scorecard` is the one exception.
+- **Commands are admin-only** unless the person asks otherwise. `/scorecard` is the one exception. `QUIZ_ADMIN_IDS` in the private config also lets listed users run `/quiz`; keep the ids out of this repo.
 - This repo is public. Keep IP addresses, usernames and server details out of it.
 
 ## Working here
