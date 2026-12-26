@@ -1,7 +1,7 @@
 """
 Quiz cog — multiple-choice questions that members answer with one tap.
 
-Slash commands for admins (Administrator-only, and hidden from everyone else):
+Slash commands for admins and QUIZ_ADMIN_IDS (hidden from non-admins by default):
   /quiz post    — paste a question and its answer, preview, then post it now
                   or queue it for later
   /quiz cancel  — drop a queued question before it goes live
@@ -57,6 +57,12 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs._storage import load_json, save_json
+
+# Optional, so configs without it (and the tests, which have no config) keep working.
+try:
+    from BotConstants import QUIZ_ADMIN_IDS
+except ImportError:
+    QUIZ_ADMIN_IDS = frozenset()
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +178,11 @@ def _split_number(text: str) -> tuple[int | None, str]:
     if match is None:
         return None, text.strip()
     return int(match.group(1)), text[match.end():].strip()
+
+
+def _can_manage(interaction: discord.Interaction) -> bool:
+    """True for administrators and the user ids listed in the bot's private config."""
+    return interaction.permissions.administrator or interaction.user.id in QUIZ_ADMIN_IDS
 
 
 def _now() -> int:
@@ -627,7 +638,7 @@ class Quiz(commands.Cog):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """
-        Hard-gate every slash command in this cog except /scorecard on Administrator.
+        Hard-gate every slash command in this cog except /scorecard on `_can_manage`.
 
         Server owners can override default_permissions in Server Settings →
         Integrations; this is the server-side enforcement. It does not apply
@@ -635,7 +646,7 @@ class Quiz(commands.Cog):
         """
         if interaction.command.qualified_name == SCORECARD_COMMAND:
             return True
-        if interaction.permissions.administrator:
+        if _can_manage(interaction):
             return True
         await interaction.response.send_message(
             "You need the **Administrator** permission to use quiz commands.",
@@ -869,7 +880,7 @@ class Quiz(commands.Cog):
     ) -> list[app_commands.Choice[str]]:
         """Offer to queue the question right behind the last one."""
         last_end = self._last_end(interaction.guild_id)
-        if not interaction.permissions.administrator or last_end is None:
+        if not _can_manage(interaction) or last_end is None:
             return []
         when = datetime.fromtimestamp(last_end, ZoneInfo(QUIZ_TIMEZONE))
         label = f"After the last question ends ({when:%m/%d %I:%M %p} Pacific)"
@@ -879,7 +890,7 @@ class Quiz(commands.Cog):
     async def _cancel_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        if not interaction.permissions.administrator:
+        if not _can_manage(interaction):
             return []
         choices = []
         for schedule_id, scheduled in self.state["scheduled"].items():
@@ -1001,7 +1012,7 @@ class Quiz(commands.Cog):
     ) -> list[app_commands.Choice[str]]:
         """Autocomplete suggestions, newest question first."""
         # Autocomplete bypasses interaction_check, so gate it here too.
-        if not interaction.permissions.administrator:
+        if not _can_manage(interaction):
             return []
         choices = []
         for message_id, record in reversed(self.state["questions"].items()):

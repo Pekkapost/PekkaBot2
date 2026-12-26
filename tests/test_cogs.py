@@ -139,6 +139,27 @@ class QuizStateTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.quiz().state["questions"]["100"]["answers"], {"2": "A"})
 
 
+class QuizPermissionTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
+    async def test_only_admins_and_listed_users_manage_the_quiz(self):
+        quiz = Quiz.Quiz(SimpleNamespace())
+        for user_id, administrator, command, allowed in (
+            (1, True, "quiz post", True),
+            (HERE, False, "quiz results", True),
+            (1, False, "quiz post", False),
+            (1, False, "quiz results", False),
+            (1, False, "scorecard", True),
+        ):
+            with self.subTest(user_id=user_id, administrator=administrator, command=command):
+                interaction = SimpleNamespace(
+                    user=SimpleNamespace(id=user_id),
+                    permissions=discord.Permissions(administrator=administrator),
+                    command=SimpleNamespace(qualified_name=command),
+                    response=SimpleNamespace(send_message=mock.AsyncMock()),
+                )
+                with mock.patch.object(Quiz, "QUIZ_ADMIN_IDS", {HERE}):
+                    self.assertIs(await quiz.interaction_check(interaction), allowed)
+
+
 class RoleMenuEmoteTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.guild = SimpleNamespace(
