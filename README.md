@@ -81,7 +81,7 @@ From the repo root:
 python Connection.py
 ```
 
-The bot logs to `output.log` in the launch directory. The file is overwritten on each launch. If a command or menu fails, the bot replies with a short ephemeral error, and the full traceback goes to `output.log`.
+The bot logs to `output.log` in the launch directory. Every line has a time, and restarts add to the file. At 1 MB it is renamed to `output.log.1`, and the three newest old files are kept. If a command or menu fails, the bot replies with a short ephemeral error, and the full traceback goes to `output.log`.
 
 ## 🎀 $\color{#fda2f5}{\textbf{Architecture}}$
 
@@ -89,11 +89,10 @@ The bot logs to `output.log` in the launch directory. The file is overwritten on
 |---|---|
 | [Connection.py](Connection.py) | Bot entry point at the repo root. |
 | [config/BotConstants.py](config/BotConstants.py) | Holds the Discord token and exposes `get_token()` / `get_invite_url()`. |
-| [src/cogs/Reminders.py](src/cogs/Reminders.py) | `/reminder` slash command group for recurring weekly reminders. **Currently disabled** (see `DISABLED_COGS`). |
 | [src/cogs/Invite.py](src/cogs/Invite.py) | `/invite` slash command that returns the bot's OAuth2 invite link. |
 | [src/cogs/Roles.py](src/cogs/Roles.py) | `/rolemenu` and `/autorole` command groups, the reaction role menus and their editor, the reaction listeners, and the on-join listener that applies auto-roles. |
 | [src/cogs/Quiz.py](src/cogs/Quiz.py) | `/quiz` command group for admins, the answer buttons under each posted question, and `/scorecard` for everyone. |
-| [data/](data/) | Auto-created at runtime. Holds `Reminders.json` (reminder schedules), `UserTimezones.json` (per-user default timezones), `Roles.json` (per-server auto-roles and posted role menus), and `Quiz.json` (posted quiz questions and members' answers). |
+| [data/](data/) | Auto-created at runtime. Holds `Roles.json` (per-server auto-roles and posted role menus) and `Quiz.json` (posted quiz questions and members' answers). |
 
 ## 🎀 $\color{#fda2f5}{\textbf{Adding a new cog}}$
 
@@ -126,34 +125,6 @@ To turn a cog off without deleting it, add its file name (without `.py`) to `DIS
 
 Every active slash command except `/scorecard` is **Administrator-only**: members without Administrator don't see the commands at all, and they can't be used in DMs. The bot also checks Administrator itself when a command runs, so changing a command's permissions in *Server Settings → Integrations* won't let non-admins use it. Members only react to the public role menus and tap the quiz buttons the commands post.
 
-### **Reminders (Manage Messages Permission)**
-
-> **Currently disabled.** `Reminders` is listed in `DISABLED_COGS` in [`Connection.py`](Connection.py), so these commands aren't registered and scheduled reminders don't fire. Saved reminders in `data/Reminders.json` are kept. Remove it from `DISABLED_COGS` to re-enable.
-
-Five subcommands of the `/reminder` slash group. Permissions can be re-bound in *Server Settings → Integrations → [Your Bot] → reminder*.
-
-| Command | Description |
-|---|---|
-| `/reminder add [channel] [weekdays] [time] [lead_minutes] [message]` | Schedule a recurring reminder. `weekdays` accepts a day, comma-separated list, or preset (`everyday`/`weekdays`/`weekends`). `time` is `HH:MM` 24-hour. `lead_minutes` is the lead time before the event the embedded timestamp points to. |
-| `/reminder list` | Ephemeral list of every reminder with its `#id`. |
-| `/reminder test [id]` | Fires a reminder immediately. Does not affect its schedule. |
-| `/reminder remove [id]` | Deletes a reminder. |
-| `/reminder timezone [tz]` | Set your default timezone for new `/reminder add` calls (shorthand like `PST` or a full IANA name). Existing reminders keep the timezone they were created with. |
-
-Times use your stored timezone (default `America/Los_Angeles`). `/add` rejects channels you can't post in, and rejects `@everyone`/`@here`/`@role` mentions unless you have **Mention Everyone** there.
-
-**Sample output**
-
-When a reminder fires, the bot posts:
-
-```
-Event starts <t:UNIX:R>
-```
-
-where `UNIX` is the event's Unix timestamp. Discord renders that token in each viewer's local timezone as a relative phrase:
-
-> Event starts **in 2 hours**
-
 ### **Roles (Administrator)**
 
 Reaction role menus via `/rolemenu` and automatic on-join roles via `/autorole`.
@@ -183,8 +154,6 @@ After setting emotes, a menu looks like:
 > 🔴 3  🔵 5  📣 12
 
 To change a role's emote, choose **Change a role's emote** in the editor. The popup has a dropdown of this server's emotes, so you don't need to remember names, and a box for any of Discord's built-in emoji: type its name like `:fire:` or paste it like 🔥. Each emote can be used for only one role per menu, and Discord checks it's a real emoji before it's saved. The intro text can include emotes by name the same way (`:pepehappy:`, `:fire:`). If a server emote and a built-in emoji share a name, the server emote wins.
-
-Menus posted by earlier versions of the bot update automatically when the bot starts. Dropdown menus switch to reactions with letter emotes, and any per-role descriptions are removed.
 
 ### **Quiz (Administrator, plus `/scorecard` for everyone)**
 
@@ -226,12 +195,7 @@ All answers are kept in `data/Quiz.json`. To cancel a question, delete its messa
 ## 🎀 $\color{#fda2f5}{\textbf{Limitations}}$
 
 - Slash-command updates take up to ~1 hour to globally propagate the first time. Set `SYNC_GUILD_ID` in [`Connection.py`](Connection.py) to your home guild's id for instant per-guild syncs while iterating.
-- The scheduler matches reminders at minute granularity; if the bot is offline through a scheduled minute, a startup catch-up pass will fire any reminder that was due in the last 10 minutes (`CATCHUP_WINDOW_MINUTES`). Outages longer than that drop the missed fire.
-- DST behavior depends on the chosen timezone. UTC has no DST. A DST zone (e.g. `America/Los_Angeles`) will skip a reminder scheduled inside the spring-forward gap and rely on `last_fired` to prevent double-fire on fall-back.
-- `last_fired` is keyed by ISO date in the reminder's stored timezone. Changing your `/reminder timezone` *after* a reminder fires today won't affect the dedup, but new reminders use the new zone going forward.
-- Reminder text containing `@everyone`/`@here`/`@role` is rejected unless the creator has **Mention Everyone** in the target channel. Bots can't bypass the creator's own permissions for these mentions.
-- Reminder data is global across every server the bot is in — the bot doesn't yet partition state per-guild. Auto-roles, by contrast, are stored per server.
-- Role menus offer at most 20 roles each (`MAX_MENU_ROLES`, Discord's limit on different reactions per message). Older dropdown menus with more than 20 roles keep their first 20 when converted. Intro text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`). A server emote is stored as about 25 characters, so an emote-heavy intro can still exceed Discord's 4096-character embed limit; such edits are rejected with a message and nothing changes.
+- Role menus offer at most 20 roles each (`MAX_MENU_ROLES`, Discord's limit on different reactions per message). Intro text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`). A server emote is stored as about 25 characters, so an emote-heavy intro can still exceed Discord's 4096-character embed limit; such edits are rejected with a message and nothing changes.
 - Reaction changes happen silently: the bot can't reply to a reaction, so if a role can't be given (for example it was moved above the bot's role), nothing happens for the member and the reason is logged to `output.log`.
 - Removing a reaction always removes the role, even if the member got that role some other way.
 - Built-in emoji names like `:fire:` are converted by the optional `emoji` package. If it isn't installed, the bot logs a warning at startup and built-in emoji have to be pasted instead. Its names mostly match Discord's, but a few differ, and skin-tone variants like `:thumbsup_tone2:` aren't recognised; paste those directly.

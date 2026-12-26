@@ -42,13 +42,10 @@ score cards keep counting it.
 State is persisted in `data/Quiz.json`:
   {"questions": {"<message_id>": Question},
    "scheduled": {"<id>": ScheduledQuestion}}
-Writes are atomic (write-tmp + rename) and loads tolerate corrupted files by
-quarantining them and starting fresh.
+See `_storage.py` for how it is written and read.
 """
 
-import json
 import logging
-import os
 import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -58,6 +55,8 @@ from zoneinfo import ZoneInfo
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
+
+from cogs._storage import load_json, save_json
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +107,7 @@ class Timing(NamedTuple):
 # Constants
 # ---------------------------------------------------------------------------
 
-_DATA_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "data")
-DATA_PATH = os.path.join(_DATA_DIR, "Quiz.json")
+DATA_FILE = "Quiz.json"
 
 EMBED_COLOUR = discord.Colour(0xFDA2F5)
 
@@ -167,15 +165,6 @@ _TIME_PATTERN = re.compile(
 # ---------------------------------------------------------------------------
 # Generic helpers (no module-state dependencies)
 # ---------------------------------------------------------------------------
-
-def _atomic_write_json(path: str, payload: object) -> None:
-    """Write JSON to <path>.tmp, then os.replace it over the real file."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w") as f:
-        json.dump(payload, f, indent=2)
-    os.replace(tmp_path, path)
-
 
 def _split_number(text: str) -> tuple[int | None, str]:
     """Split a leading `7. ` off `text`."""
@@ -411,45 +400,15 @@ def _join_within(parts: list[str], separator: str, limit: int) -> str:
 # Persistence (Quiz.json)
 # ---------------------------------------------------------------------------
 
-def _empty_state() -> dict:
-    return {"questions": {}, "scheduled": {}}
-
-
 def _load_state() -> dict:
-    """
-    Read the persisted questions. Missing file → empty state. Corrupt file →
-    quarantined to Quiz.json.bad-<timestamp> and started fresh.
-
-    A missing `ends_at` is left alone: it marks a question from before end
-    times existed, which `Quiz._default_missing_end_times` still has to update.
-    """
-    if not os.path.exists(DATA_PATH):
-        return _empty_state()
-    try:
-        with open(DATA_PATH) as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            raise json.JSONDecodeError("not an object", "", 0)
-    except json.JSONDecodeError:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        bad_path = f"{DATA_PATH}.bad-{stamp}"
-        try:
-            os.replace(DATA_PATH, bad_path)
-            logger.error(
-                "Corrupted Quiz.json quarantined to %s; starting with empty state", bad_path
-            )
-        except OSError:
-            logger.exception("Could not quarantine corrupted %s", DATA_PATH)
-        return _empty_state()
-    data.setdefault("questions", {})
-    for record in data["questions"].values():
-        record.setdefault("cleared", False)
-    data.setdefault("scheduled", {})
-    return data
+    state = load_json(DATA_FILE)
+    state.setdefault("questions", {})
+    state.setdefault("scheduled", {})
+    return state
 
 
 def _save_state(state: dict) -> None:
-    _atomic_write_json(DATA_PATH, state)
+    save_json(DATA_FILE, state)
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +617,6 @@ class Quiz(commands.Cog):
         # Question or schedule id → Unix time before which a failed reveal or
         # post isn't retried.
         self.retry_at: dict[str, int] = {}
-        self.outdated_posts = self._default_missing_end_times()
 
     async def cog_load(self) -> None:
         self.client.add_view(QuizView(self, len(LETTERS)))
@@ -1005,14 +963,6 @@ class Quiz(commands.Cog):
     @_run_due.before_loop
     async def _before_run_due(self) -> None:
         await self.client.wait_until_ready()
-        for message_id in self.outdated_posts:
-            record = self.state["questions"][message_id]
-            if not _is_open(record):
-                continue
-            try:
-                await self._refresh_post(int(message_id), record)
-            except Exception:
-                logger.exception("Could not show the end time on question %s", message_id)
 
     # -----------------------------------------------------------------------
     # Event listeners
@@ -1066,24 +1016,6 @@ class Quiz(commands.Cog):
                 choices.append(app_commands.Choice(name=label[:100], value=message_id))
         return choices[:MAX_AUTOCOMPLETE_CHOICES]
 
-    def _default_missing_end_times(self) -> list[str]:
-        """
-        Give open questions from before end times existed the default one.
-
-        Returns their message ids, since the posts don't show it yet.
-        """
-        updated = []
-        for message_id, record in self.state["questions"].items():
-            if "ends_at" in record:
-                continue
-            still_open = not record["revealed"] and not record["deleted"]
-            record["ends_at"] = _next_midnight(_now()) if still_open else None
-            if still_open:
-                updated.append(message_id)
-        if updated:
-            _save_state(self.state)
-        return updated
-
     def _last_end(self, guild_id: int) -> int | None:
         """When the server's last active or scheduled question ends, if any has an end time."""
         questions = [
@@ -1127,18 +1059,17 @@ class Quiz(commands.Cog):
         if channel is None:
             channel = await self.client.fetch_channel(scheduled["channel_id"])
         draft = {key: scheduled[key] for key in QuizDraft.__annotations__}
-        await self._post_question(channel, draft)
-        self.state["scheduled"].pop(schedule_id, None)
-        _save_state(self.state)
+        await self._post_question(channel, draft, schedule_id)
 
     async def _post_question(
-        self, channel: discord.TextChannel, draft: QuizDraft
+        self, channel: discord.TextChannel, draft: QuizDraft, schedule_id: str | None = None
     ) -> discord.Message:
         """
         Post `draft` publicly and start accepting answers.
 
         An end time that already passed (a slow preview, or the bot was
-        offline) is replaced by the default one in `draft`.
+        offline) is replaced by the default one in `draft`. `schedule_id` is
+        the queue entry to drop once the question is up.
         """
         if draft["ends_at"] is not None and draft["ends_at"] <= _now():
             draft["ends_at"] = _next_midnight(_now())
@@ -1154,6 +1085,8 @@ class Quiz(commands.Cog):
             "cleared": False,
             "answers": {},
         }
+        # Dropped before saving: if the save fails, a retry would post it twice.
+        self.state["scheduled"].pop(schedule_id, None)
         _save_state(self.state)
         return message
 
@@ -1169,7 +1102,15 @@ class Quiz(commands.Cog):
             )
         if letter != previous:
             record["answers"][str(user_id)] = letter
-            _save_state(self.state)
+            try:
+                _save_state(self.state)
+            except OSError:
+                # Forget the pick, so tapping again retries instead of claiming it's saved.
+                if previous is None:
+                    del record["answers"][str(user_id)]
+                else:
+                    record["answers"][str(user_id)] = previous
+                raise
         return f"Your answer is **{letter}**. Tap another letter to change it."
 
     async def _question_message(

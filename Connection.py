@@ -25,6 +25,7 @@ from BotConstants import get_token
 
 import asyncio
 import logging
+from logging.handlers import RotatingFileHandler
 
 import discord
 from discord.ext import commands
@@ -35,14 +36,16 @@ SYNC_GUILD_ID: int | None = None
 # Cog modules (file names under src/cogs/, without .py) that are kept in the
 # repo but not loaded. Their slash commands disappear on the next sync, and
 # any background tasks they own don't run. Remove a name to re-enable it.
-DISABLED_COGS: set[str] = {"Reminders"}
+DISABLED_COGS: set[str] = set()
 
-# Bot logs go to output.log in the launch directory.
+# Bot logs go to output.log in the launch directory. Restarts add to it; when
+# it reaches 1 MB it becomes output.log.1, and the three newest old ones are kept.
 logger = logging.getLogger(__name__)
 logging.basicConfig(
-    filename="output.log",
-    filemode="w",
-    format="%(name)s - %(levelname)s - %(message)s",
+    handlers=[
+        RotatingFileHandler("output.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    ],
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 
 

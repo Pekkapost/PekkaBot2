@@ -42,7 +42,7 @@ This only works on the person's own PC, on their home network, where `ssh pekkab
    ssh -o BatchMode=yes pekkabot-vm 'systemctl is-active pekkabot2; systemctl show pekkabot2 -p NRestarts -p ActiveEnterTimestamp; cd ~/PekkaBot2 && git rev-parse --short HEAD && tail -n 30 output.log'
    ```
 
-   It is healthy when the service is `active`, `NRestarts` isn't climbing on a second look, and `output.log` has no new traceback. The log starts fresh on each launch.
+   It is healthy when the service is `active`, `NRestarts` isn't climbing on a second look, and `output.log` has no traceback from after the restart. Each line starts with its time, and older launches stay in the log.
 
 7. Tell the person the old and new commit, what changed in plain words, and whether the bot is healthy. If commands were added or renamed, mention that Discord may show the old list until they press Ctrl+R.
 

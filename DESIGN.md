@@ -75,7 +75,7 @@ Extract the directory anchor into a single constant when multiple paths share th
 | Variable / parameter | `snake_case` | `event_time`, `record_id` |
 | Module-level constant | `UPPER_SNAKE_CASE` | `DEFAULT_TIMEOUT`, `MAX_PAYLOAD_LEN` |
 | Class | `PascalCase` | `Worker`, `Record` |
-| Module-private (any kind) | `_leading_underscore` | `_atomic_write_json`, `_DATA_DIR` |
+| Module-private (any kind) | `_leading_underscore` | `_split_number`, `_NO_MENTIONS` |
 | Loop variable | `snake_case`, descriptive | `for record in records:` (not `for r in ...`) |
 
 ### Rules of thumb
@@ -174,7 +174,7 @@ Top-level state with mixed-shape contents. Adding a deeply nested TypedDict for 
 ### `object` for "any JSON-serializable value"
 
 ```python
-def _atomic_write_json(path: str, payload: object) -> None:
+def save_json(name: str, payload: object) -> None:
 ```
 
 `Any` invites trouble; `object` says "I won't introspect this; the JSON encoder will."
@@ -217,7 +217,7 @@ _PRIVATE_PATTERN = re.compile(...)
 # Generic helpers (no module-state dependencies)
 # ---------------------------------------------------------------------------
 
-def _atomic_write_json(...): ...
+def _split_number(...): ...
 def _normalize(...): ...
 
 
@@ -377,9 +377,10 @@ The entry-point file configures the root handler:
 
 ```python
 logging.basicConfig(
-    filename="output.log",
-    filemode="w",
-    format="%(name)s - %(levelname)s - %(message)s",
+    handlers=[
+        RotatingFileHandler("output.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    ],
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 ```
 
@@ -553,12 +554,13 @@ Within a long class, use section dividers to group related methods.
 
 ## 15. Persistence Patterns
 
-Whenever the app reads / writes state to disk:
+Whenever the app reads / writes state to disk, use `save_json` and `load_json` from [`_storage.py`](src/cogs/_storage.py). They follow these patterns:
 
 ### Atomic writes via tmp + rename
 
 ```python
-def _atomic_write_json(path: str, payload: object) -> None:
+def save_json(name: str, payload: object) -> None:
+    path = ...
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp_path = path + ".tmp"
     with open(tmp_path, "w") as f:
@@ -858,7 +860,7 @@ __pycache__/
 *.egg-info/
 config/<App>Settings.py
 data/
-output.log
+output.log*
 ```
 
 Plus any IDE / editor / tooling directories that hold per-developer state.
