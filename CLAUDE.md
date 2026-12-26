@@ -17,6 +17,6 @@ This is a separate bot from PekkaBot (Java), with its own Discord account and re
 
 - Run `ruff check .` before committing. A hook also checks each edited file, but only in sessions started in this folder, not in cloud project threads. Install it with `pip install ruff`.
 - Don't run `ruff format` on existing files. The code isn't formatted with it, so it would bury the real change.
-- There is no test suite. Check logic with a throwaway script that doesn't connect to Discord, and say what you couldn't test.
+- Run the tests with `python -m unittest discover tests`. They don't connect to Discord, so say what you couldn't test.
 - Update the README when a command or its behavior changes.
 - `/deploy-bot` puts `main` on the VM. Only the person starts it.

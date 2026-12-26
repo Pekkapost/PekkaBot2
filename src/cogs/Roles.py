@@ -17,11 +17,6 @@ working across restarts without any message cache. New roles get a default
 letter emote (🇦, 🇧, …) until an admin picks another. Admin edits are saved
 and pushed to the posted message (embed and reactions) immediately.
 
-Menus saved by earlier versions are brought up to date once the bot
-connects (`_convert_legacy_menus`) or on first edit: dropdown-era menus (no
-`role_emojis`) lose the dropdown and get default emotes, and per-role
-descriptions (`role_descriptions`, since removed) are dropped.
-
 **Safety rules.** Discord only lets an account assign roles strictly below
 its own highest role. The bot enforces the same rule for the *invoker*
 (unless they own the server) and checks its own position, so an admin
@@ -41,21 +36,19 @@ and in the Developer Portal) — without it Discord never sends join events.
 State is persisted in `data/Roles.json`:
   {"auto_roles": {"<guild_id>": [<role_id>, ...]},
    "menus": {"<message_id>": RoleMenu}}
-Writes are atomic (write-tmp + rename) and loads tolerate corrupted files by
-quarantining them and starting fresh.
+See `_storage.py` for how it is written and read.
 """
 
 import copy
-import json
 import logging
-import os
 import re
-from datetime import datetime, timezone
 from typing import TypedDict
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+
+from cogs._storage import load_json, save_json
 
 # Optional: maps Discord's built-in emoji names (:fire:) to the emoji itself.
 # Without it the bot still works; built-in emoji just have to be pasted.
@@ -84,8 +77,7 @@ class RoleMenu(TypedDict):
 # Constants
 # ---------------------------------------------------------------------------
 
-_DATA_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "data")
-DATA_PATH = os.path.join(_DATA_DIR, "Roles.json")
+DATA_FILE = "Roles.json"
 
 EMBED_COLOUR = discord.Colour(0xFDA2F5)
 
@@ -136,15 +128,6 @@ _VARIATION_SELECTOR = "️"
 # ---------------------------------------------------------------------------
 # Generic helpers (no module-state dependencies)
 # ---------------------------------------------------------------------------
-
-def _atomic_write_json(path: str, payload: object) -> None:
-    """Write JSON to <path>.tmp, then os.replace it over the real file."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w") as f:
-        json.dump(payload, f, indent=2)
-    os.replace(tmp_path, path)
-
 
 def _assignability_problem(role: discord.Role, actor: discord.Member) -> str | None:
     """
@@ -276,6 +259,14 @@ def _emoji_key(emoji: str | discord.PartialEmoji | discord.Emoji) -> str:
     return emoji.name.replace(_VARIATION_SELECTOR, "")
 
 
+def _can_show(emoji: str | None, guild: discord.Guild) -> bool:
+    """False for a server emote that was deleted or is unavailable; Discord refuses those."""
+    custom = _CUSTOM_EMOJI_PATTERN.fullmatch(emoji or "")
+    if custom is None:
+        return emoji is not None
+    return any(emote.id == int(custom.group(2)) and emote.is_usable() for emote in guild.emojis)
+
+
 def _parse_emote(raw: str, guild: discord.Guild) -> tuple[str | None, str | None]:
     """
     Turn admin input into a single reaction emote: (emote, None) or (None, problem).
@@ -316,11 +307,6 @@ def _parse_emote(raw: str, guild: discord.Guild) -> tuple[str | None, str | None
 def _menu_roles(menu: RoleMenu, guild: discord.Guild) -> list[discord.Role]:
     """The menu's roles the bot can currently hand out, in stored order."""
     return [role for role in map(guild.get_role, menu["role_ids"]) if _is_usable(role)]
-
-
-def _needs_upgrade(menu: dict) -> bool:
-    """True for menus saved by earlier versions (dropdown-era or with role descriptions)."""
-    return "role_emojis" not in menu or "role_descriptions" in menu
 
 
 def _fill_default_emojis(menu: RoleMenu) -> None:
@@ -400,7 +386,7 @@ async def _sync_reactions(
             wanted[_emoji_key(emoji)] = emoji
     existing = {_emoji_key(reaction.emoji): reaction for reaction in message.reactions}
     for key, emoji in wanted.items():
-        if key not in existing or not existing[key].me:
+        if (key not in existing or not existing[key].me) and _can_show(emoji, message.guild):
             await message.add_reaction(emoji)
     for key, reaction in existing.items():
         if key in wanted:
@@ -410,50 +396,24 @@ async def _sync_reactions(
         except discord.Forbidden:
             if reaction.me:
                 await message.remove_reaction(reaction.emoji, message.guild.me)
+        except discord.NotFound:
+            # Already gone, for example because its emote was deleted.
+            pass
 
 
 # ---------------------------------------------------------------------------
 # Persistence (Roles.json)
 # ---------------------------------------------------------------------------
 
-def _empty_state() -> dict:
-    return {"auto_roles": {}, "menus": {}}
-
-
 def _load_state() -> dict:
-    """
-    Read the persisted role config. Missing file → empty state. Corrupt
-    file → quarantined to Roles.json.bad-<timestamp> and started fresh.
-
-    Old menu fields are deliberately left as-is: a missing `role_emojis` or a
-    leftover `role_descriptions` marks a menu that `Roles._upgrade_menu`
-    still needs to update on Discord, not just on disk.
-    """
-    if not os.path.exists(DATA_PATH):
-        return _empty_state()
-    try:
-        with open(DATA_PATH) as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            raise json.JSONDecodeError("not an object", "", 0)
-    except json.JSONDecodeError:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        bad_path = f"{DATA_PATH}.bad-{stamp}"
-        try:
-            os.replace(DATA_PATH, bad_path)
-            logger.error(
-                "Corrupted Roles.json quarantined to %s; starting with empty state", bad_path
-            )
-        except OSError:
-            logger.exception("Could not quarantine corrupted %s", DATA_PATH)
-        return _empty_state()
-    data.setdefault("auto_roles", {})
-    data.setdefault("menus", {})
-    return data
+    state = load_json(DATA_FILE)
+    state.setdefault("auto_roles", {})
+    state.setdefault("menus", {})
+    return state
 
 
 def _save_state(state: dict) -> None:
-    _atomic_write_json(DATA_PATH, state)
+    save_json(DATA_FILE, state)
 
 
 # ---------------------------------------------------------------------------
@@ -634,9 +594,10 @@ class RoleMenuEditorView(_AdminMenuView):
                 discord.SelectOption(
                     label=role.name,
                     value=str(role.id),
-                    emoji=menu["role_emojis"].get(str(role.id)),
+                    emoji=emote if _can_show(emote, guild) else None,
                 )
                 for role in current
+                for emote in [menu["role_emojis"].get(str(role.id))]
             ] or [discord.SelectOption(label="No roles", value="0")],
             disabled=not current,
             row=1,
@@ -1095,22 +1056,6 @@ class Roles(commands.Cog):
                 "No role menu found — pick one from the suggestions.", ephemeral=True
             )
             return
-        if _needs_upgrade(record):
-            # Converting a dropdown menu adds reactions, which can take a while.
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            note = (
-                "Converted this menu from a dropdown to reactions with letter emotes."
-                if "role_emojis" not in record
-                else "Removed the old role descriptions from this menu."
-            )
-            problem = await self._upgrade_menu(interaction.guild, int(menu))
-            if str(menu) not in self.state["menus"]:
-                await interaction.edit_original_response(content=problem)
-                return
-            await RoleMenuEditorView.show(
-                self, interaction, interaction, int(menu), "\n".join(filter(None, [note, problem]))
-            )
-            return
         await RoleMenuEditorView.show(self, interaction, interaction, int(menu))
 
     @rolemenu_edit.autocomplete("menu")
@@ -1199,11 +1144,6 @@ class Roles(commands.Cog):
             await self._apply_auto_roles(after)
 
     @commands.Cog.listener()
-    async def on_ready(self) -> None:
-        # Fires on every reconnect; conversion skips menus already converted.
-        await self._convert_legacy_menus()
-
-    @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         await self._handle_reaction(payload, adding=True)
 
@@ -1220,8 +1160,7 @@ class Roles(commands.Cog):
         for menu in self.state["menus"].values():
             if menu["guild_id"] == role.guild.id and role.id in menu["role_ids"]:
                 menu["role_ids"].remove(role.id)
-                menu.get("role_emojis", {}).pop(str(role.id), None)
-                menu.get("role_descriptions", {}).pop(str(role.id), None)
+                menu["role_emojis"].pop(str(role.id), None)
                 changed = True
         if changed:
             _save_state(self.state)
@@ -1329,7 +1268,7 @@ class Roles(commands.Cog):
         if payload.guild_id is None or payload.user_id == self.client.user.id:
             return
         menu = self.state["menus"].get(str(payload.message_id))
-        if menu is None or "role_emojis" not in menu:
+        if menu is None:
             return
         key = _emoji_key(payload.emoji)
         role_id = next(
@@ -1365,87 +1304,6 @@ class Roles(commands.Cog):
                 "Reaction role %s failed for member %s in guild %s", role_id, member.id, guild.id
             )
 
-    async def _backfill_menu_text(self, guild: discord.Guild, message_id: int) -> str | None:
-        """
-        Copy title/intro from the posted embed into menus that pre-date storing them.
-
-        Returns a user-facing problem string if the message can't be read.
-        """
-        menu = self.state["menus"][str(message_id)]
-        if "title" in menu:
-            return None
-        channel = guild.get_channel_or_thread(menu["channel_id"])
-        if channel is None:
-            self._forget_menus({message_id})
-            return "That menu's channel no longer exists, so the menu was removed."
-        try:
-            message = await channel.fetch_message(message_id)
-        except discord.NotFound:
-            self._forget_menus({message_id})
-            return "That menu's message no longer exists, so the menu was removed."
-        except discord.HTTPException as e:
-            return f"Couldn't read the menu message: {e}."
-        embed = message.embeds[0] if message.embeds else None
-        menu["title"] = (embed.title if embed else None) or DEFAULT_MENU_TITLE
-        menu["description"] = embed.description if embed else None
-        _save_state(self.state)
-        return None
-
-    async def _upgrade_menu(self, guild: discord.Guild, message_id: int) -> str | None:
-        """
-        Bring a menu saved by an earlier version up to date, on disk and on Discord.
-
-        Dropdown-era menus get default emotes and lose the dropdown; leftover
-        per-role descriptions are dropped from the record and the posted
-        embed. Returns a user-facing problem string, if any. A no-op for
-        current menus.
-        """
-        menu = self.state["menus"][str(message_id)]
-        if not _needs_upgrade(menu):
-            return None
-        dropdown_era = "role_emojis" not in menu
-        dropped: list[int] = []
-        if dropdown_era:
-            problem = await self._backfill_menu_text(guild, message_id)
-            if problem:
-                return problem
-            # Dropdown menus allowed 25 roles; reactions allow 20.
-            dropped = menu["role_ids"][MAX_MENU_ROLES:]
-            menu["role_ids"] = menu["role_ids"][:MAX_MENU_ROLES]
-            menu["role_emojis"] = {}
-            _fill_default_emojis(menu)
-        had_descriptions = bool(menu.pop("role_descriptions", None))
-        _save_state(self.state)
-        if not (dropdown_era or had_descriptions):
-            return None
-        problem = await self._push_menu_update(guild, message_id)
-        if dropped:
-            problem = "\n".join(filter(None, [
-                problem,
-                f"Reaction menus hold at most {MAX_MENU_ROLES} roles; "
-                f"{len(dropped)} role(s) were removed from this menu.",
-            ]))
-        return problem
-
-    async def _convert_legacy_menus(self) -> None:
-        """Update every menu saved by an earlier version; runs once the gateway is ready."""
-        for message_id, menu in list(self.state["menus"].items()):
-            if not _needs_upgrade(menu):
-                continue
-            guild = self.client.get_guild(menu["guild_id"])
-            if guild is None:
-                continue
-            # One bad menu shouldn't stop the rest from converting.
-            try:
-                problem = await self._upgrade_menu(guild, int(message_id))
-            except Exception:
-                logger.exception("Failed to convert role menu %s", message_id)
-                continue
-            if problem:
-                logger.warning("Converted role menu %s with issues: %s", message_id, problem)
-            else:
-                logger.info("Updated role menu %s to the current format", message_id)
-
     async def _try_reaction(
         self,
         guild: discord.Guild,
@@ -1479,7 +1337,7 @@ class Roles(commands.Cog):
 
     async def _push_menu_update(self, guild: discord.Guild, message_id: int) -> str | None:
         """
-        Re-render the posted menu from saved state: embed, no dropdown, reactions.
+        Re-render the posted menu from saved state: embed and reactions.
 
         Returns a user-facing problem string on failure. If the message is
         gone, the menu is forgotten.
@@ -1491,9 +1349,8 @@ class Roles(commands.Cog):
             return "The menu's channel no longer exists, so the menu was removed."
         roles = _menu_roles(menu, guild)
         try:
-            # view=None also strips the dropdown from menus made by older versions.
             message = await channel.get_partial_message(message_id).edit(
-                embed=_menu_embed(menu, roles), view=None
+                embed=_menu_embed(menu, roles)
             )
             await _sync_reactions(message, menu, roles)
         except discord.NotFound:
