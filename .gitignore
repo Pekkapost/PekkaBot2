@@ -2,7 +2,7 @@ config/BotConstants.py
 __pycache__/
 .claude/settings.local.json
 .claude/worktrees/
-output.log
+output.log*
 data/
 .venv/
 .env
