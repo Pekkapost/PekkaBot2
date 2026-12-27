@@ -165,6 +165,7 @@ To change a role's emote, choose **Change a role's emote** in the editor. The po
 | `/quiz endtime [time] [question]` | Sets when questions close and reveal their answer on their own. Leave `question` empty to set it for every active question. `time` is Pacific time, like `12/26 12am`, `2026-12-26 00:00` or `9:30pm` (the next one); `off` removes it. The posted questions show the end time. |
 | `/quiz results [question]` | Leave `question` empty to privately list every scheduled, active and finished question, with answer counts and everyone's score on the finished ones. Pick a question to see who chose which option. |
 | `/quiz clear [question]` | Takes one question, or all of them if left empty, off the `/quiz results` list and its scores. Nothing is deleted: answers and `/scorecard` are unaffected. An active question can still be answered, and is listed again when you reveal it. |
+| `/quiz dmscores` | For when the quiz is over. Tells you how many members would get a DM, and after you click **Send DMs**, privately sends everyone who answered their score, plus each finished question with their answer and the right one. Questions that aren't revealed yet are left out, and you're warned if there are any. Cleared questions count. Running it again sends new DMs to everyone. |
 | `/scorecard` | For every member. Privately shows their own score and picks. Unrevealed questions show only what they picked, not whether it's right. |
 
 To let someone without Administrator run the `/quiz` commands, add their Discord user id to `config/BotConstants.py` as `QUIZ_ADMIN_IDS = {123456789012345678}` and restart the bot. Discord still hides `/quiz` from them until you also add them under *Server Settings → Integrations → [Your Bot] → /quiz*.
@@ -184,7 +185,7 @@ The answer starts with the right letter, and anything after it is shown as the e
 7. C) The crit ignores the raised Defense. A crit did 2.7 times the damage of a normal hit.
 ```
 
-Members tap a letter under the question. Only they see the confirmation, it doesn't say whether they're right, and they can change their pick until the reveal. Nothing posted publicly says what anyone picked; only admins can see that, through `/quiz results`.
+Members tap a letter under the question. Only they see the confirmation, it doesn't say whether they're right, and they can change their pick until the reveal. Nothing posted publicly says what anyone picked; only admins can see that, through `/quiz results`. The DMs from `/quiz dmscores` hold only the member's own answers.
 
 All answers are kept in `data/Quiz.json`. To cancel a question, delete its message before revealing it. Revealed questions keep counting even if their message is deleted.
 
@@ -205,6 +206,7 @@ All answers are kept in `data/Quiz.json`. To cancel a question, delete its messa
 - The `/rolemenu create`, `/rolemenu edit`, and `/autorole add` menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
 - If the bot is offline when a quiz question should end or start, it catches up once it's back online. If an automatic reveal or post fails, it retries every 10 minutes (`RETRY_SECONDS`).
 - **After the last question ends** is turned into a fixed time when you pick it. If you later change that question's end time or reveal it early, the scheduled question still appears at the original time.
+- `/quiz dmscores` can't reach members who turned off DMs from the server or left it. It lists them for you afterwards. The DMs go out about one per second (`DM_PAUSE_SECONDS`), because Discord can block bots that open many at once.
 - A quiz question deleted while the bot is offline still shows as open until an admin tries to reveal it, because the bot never hears about the deletion.
 - Auto-roles apply only to members who join *after* the role is added; existing members aren't backfilled. Bot accounts never receive auto-roles.
 - In servers with Membership Screening (rules acceptance), auto-roles are held until the new member accepts the rules.
