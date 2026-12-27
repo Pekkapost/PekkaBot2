@@ -10,6 +10,8 @@ Slash commands for admins and QUIZ_ADMIN_IDS (hidden from non-admins by default)
                   score, or see who picked what on one of them (ephemeral)
   /quiz clear   — take questions off the /quiz results list
   /quiz endtime — set when questions close and reveal themselves
+  /quiz dmscores — once the quiz is over, DM every participant their own score
+                  with what they got right and wrong
 
 Slash command for everyone:
   /scorecard    — see your own score and picks (ephemeral)
@@ -21,6 +23,8 @@ saying whether it's right, and can be changed until the answer is revealed.
 **Privacy.** Nothing public says what anyone picked. Even a "2 of 2 got it
 right" count would give picks away in a small quiz, so the reveal has none.
 The score card never says whether a pick on an unrevealed question is right.
+`/quiz dmscores` leaves unrevealed questions out, and each DM holds only that
+member's own picks.
 
 **Persistent buttons.** Every question uses the same button ids, so one
 timeout-free `QuizView` registered in `cog_load` handles clicks on all of
@@ -45,6 +49,7 @@ State is persisted in `data/Quiz.json`:
 See `_storage.py` for how it is written and read.
 """
 
+import asyncio
 import logging
 import re
 from collections import Counter
@@ -129,6 +134,8 @@ MAX_EMBED_DESCRIPTION_LEN = 4096
 # One list page and the scores share a message, whose embeds may total 6000 characters.
 MAX_RESULTS_PAGE_LEN = 1800
 MAX_SNIPPET_LEN = 60
+# Longer in the DMs, where members read back what each question and answer was.
+MAX_DM_SNIPPET_LEN = 250
 MAX_AUTOCOMPLETE_CHOICES = 25
 
 OPEN_FOOTER = "Tap a letter to answer. You can change it until the answer is revealed."
@@ -144,6 +151,8 @@ QUIZ_TIMEZONE = "America/Los_Angeles"
 CHECK_INTERVAL_SECONDS = 15
 # How long to wait before retrying an automatic reveal that failed.
 RETRY_SECONDS = 600
+# Discord can block a bot from opening DMs if it messages many members at once.
+DM_PAUSE_SECONDS = 1
 # A date typed without a year means the next one, but only this far ahead;
 # otherwise a date that just passed would silently become next year's.
 MAX_DAYS_INTO_NEXT_YEAR = 183
@@ -354,19 +363,40 @@ def _is_listed(record: Question) -> bool:
     return not record["cleared"] and (record["revealed"] or not record["deleted"])
 
 
-def _snippet(question: QuizDraft) -> str:
-    """The start of the question text on one line."""
-    snippet = " ".join(question["text"].split())
-    if len(snippet) > MAX_SNIPPET_LEN:
-        snippet = snippet[:MAX_SNIPPET_LEN - 1].rstrip() + "…"
+def _snippet(text: str, limit: int = MAX_SNIPPET_LEN) -> str:
+    """The start of `text` on one line."""
+    snippet = " ".join(text.split())
+    if len(snippet) > limit:
+        snippet = snippet[:limit - 1].rstrip() + "…"
     return snippet
+
+
+def _option_snippet(question: QuizDraft, letter: str) -> str:
+    """One option for a member's results DM, like `**B)** Its text`."""
+    option = question["options"][LETTERS.index(letter)]
+    return f"**{letter})** {_snippet(option, MAX_DM_SNIPPET_LEN)}"
+
+
+def _personal_result(record: Question, user_id: str) -> str:
+    """One question in a member's results DM: what they picked and what was right."""
+    pick = record["answers"].get(user_id)
+    correct = _option_snippet(record, record["correct"])
+    if pick == record["correct"]:
+        mark, lines = "✅", [f"Your answer: {correct}"]
+    elif pick:
+        mark = "❌"
+        lines = [f"Your answer: {_option_snippet(record, pick)}", f"Right answer: {correct}"]
+    else:
+        mark, lines = "➖", ["You didn't answer.", f"Right answer: {correct}"]
+    question = _snippet(record["text"], MAX_DM_SNIPPET_LEN)
+    return "\n".join([f"{mark} **{_question_title(record)}:** {question}", *lines, ""])
 
 
 def _scheduled_line(scheduled: ScheduledQuestion) -> str:
     """One /quiz results line for a queued question."""
     ends = f"<t:{scheduled['ends_at']}:f>" if scheduled["ends_at"] is not None else "no end time"
     return (
-        f"- {_question_title(scheduled)}: {_snippet(scheduled)} "
+        f"- {_question_title(scheduled)}: {_snippet(scheduled['text'])} "
         f"(<#{scheduled['channel_id']}>, <t:{scheduled['starts_at']}:f> to {ends})"
     )
 
@@ -383,7 +413,7 @@ def _results_line(message_id: str, record: Question) -> str:
     counts = f"{_count_correct(record)} of {total} right" if total else "no answers yet"
     if record["ends_at"] is not None and not record["revealed"]:
         counts += f", ends <t:{record['ends_at']}:f>"
-    return f"- {title}: {_snippet(record)} ({counts})"
+    return f"- {title}: {_snippet(record['text'])} ({counts})"
 
 
 def _split_pages(lines: list[str], limit: int) -> list[str]:
@@ -395,6 +425,10 @@ def _split_pages(lines: list[str], limit: int) -> list[str]:
         else:
             pages.append(line)
     return pages
+
+
+def _member_count(count: int) -> str:
+    return "1 member" if count == 1 else f"{count} members"
 
 
 def _join_within(parts: list[str], separator: str, limit: int) -> str:
@@ -608,6 +642,41 @@ class DraftView(discord.ui.View):
         if self.draft["ends_at"] is None:
             return "Use `/quiz reveal` when you want to close it and show the answer."
         return f"It closes and shows the answer at <t:{self.draft['ends_at']}:F>."
+
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+    ) -> None:
+        await _report_component_error(interaction, error)
+
+
+class SendScoresView(discord.ui.View):
+    """The confirmation under /quiz dmscores, because sent DMs can't be called back."""
+
+    def __init__(self, cog: "Quiz"):
+        super().__init__(timeout=DRAFT_TIMEOUT_SECONDS)
+        self.cog = cog
+
+    @discord.ui.button(label="Send DMs", style=discord.ButtonStyle.success)
+    async def send(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        # Stop first so a double click can't send everyone two DMs.
+        if self.is_finished():
+            await interaction.response.defer()
+            return
+        self.stop()
+        await interaction.response.edit_message(content="Sending the DMs…", view=None)
+        sent, failed = await self.cog._send_scores(interaction.guild)
+        notice = f"Sent the results to {_member_count(sent)}."
+        if failed:
+            notice += (
+                f"\nI couldn't DM {_join_within(failed, ', ', MAX_EMBED_FIELD_LEN)}. They may have "
+                "DMs turned off or have left the server. Members can still use `/scorecard`."
+            )
+        await interaction.edit_original_response(content=notice, allowed_mentions=_NO_MENTIONS)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.stop()
+        await interaction.response.edit_message(content="Cancelled. No DMs were sent.", view=None)
 
     async def on_error(
         self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
@@ -867,6 +936,41 @@ class Quiz(commands.Cog):
                 "when you reveal them."
             )
         await interaction.response.send_message(notice, ephemeral=True)
+
+    @quiz_group.command(name="dmscores", description="DM every participant their score.")
+    async def quiz_dmscores(self, interaction: discord.Interaction) -> None:
+        """Say who would get a DM about what, and send them once confirmed."""
+        revealed = self._revealed_questions(interaction.guild_id)
+        participants = {user_id for record in revealed for user_id in record["answers"]}
+        if not participants:
+            await interaction.response.send_message(
+                "Nobody has answered a finished question yet, so there's nothing to send.",
+                ephemeral=True,
+            )
+            return
+        questions = "1 finished question" if len(revealed) == 1 else (
+            f"{len(revealed)} finished questions"
+        )
+        notice = (
+            f"This sends a DM to {_member_count(len(participants))} with their score on "
+            f"{questions}, and which ones they got right and wrong. It can't be undone."
+        )
+        unfinished = sum(
+            question["guild_id"] == interaction.guild_id
+            for question in [
+                *self.state["scheduled"].values(),
+                *(
+                    record for record in self.state["questions"].values()
+                    if not record["revealed"] and not record["deleted"]
+                ),
+            ]
+        )
+        if unfinished:
+            notice += (
+                f"\n⚠️ The quiz isn't over: {unfinished} active or scheduled question(s) "
+                "won't be included."
+            )
+        await interaction.response.send_message(notice, view=SendScoresView(self), ephemeral=True)
 
     @quiz_reveal.autocomplete("question")
     async def _reveal_autocomplete(
@@ -1301,6 +1405,49 @@ class Quiz(commands.Cog):
             description=_join_within([summary, "", *lines], "\n", MAX_EMBED_DESCRIPTION_LEN),
             colour=EMBED_COLOUR,
         )
+
+    def _revealed_questions(self, guild_id: int) -> list[Question]:
+        """The server's finished questions, oldest first, including cleared ones."""
+        return [
+            record for record in self.state["questions"].values()
+            if record["guild_id"] == guild_id and record["revealed"]
+        ]
+
+    async def _send_scores(self, guild: discord.Guild) -> tuple[int, list[str]]:
+        """DM all participants their results. Returns how many got it and who didn't."""
+        revealed = self._revealed_questions(guild.id)
+        # A dict instead of a set keeps the order in which members joined the quiz.
+        participants = dict.fromkeys(
+            user_id for record in revealed for user_id in record["answers"]
+        )
+        failed: list[str] = []
+        for user_id in participants:
+            try:
+                dm_channel = await self.client.create_dm(discord.Object(int(user_id)))
+                for embed in self._personal_embeds(guild.name, revealed, user_id):
+                    await dm_channel.send(embed=embed)
+            except Exception:
+                # One member with closed DMs mustn't stop the others from getting theirs.
+                failed.append(f"<@{user_id}>")
+                logger.warning("Could not DM quiz results to %s", user_id, exc_info=True)
+            await asyncio.sleep(DM_PAUSE_SECONDS)
+        return len(participants) - len(failed), failed
+
+    def _personal_embeds(
+        self, guild_name: str, revealed: list[Question], user_id: str
+    ) -> list[discord.Embed]:
+        """One member's score and every finished question, split over as many embeds as needed."""
+        score = sum(record["answers"].get(user_id) == record["correct"] for record in revealed)
+        lines = [
+            f"You got **{score} of {len(revealed)}** right. Thanks for playing!\n",
+            *(_personal_result(record, user_id) for record in revealed),
+        ]
+        return [
+            discord.Embed(
+                title=f"Your quiz results in {guild_name}", description=page, colour=EMBED_COLOUR
+            )
+            for page in _split_pages(lines, MAX_EMBED_DESCRIPTION_LEN)
+        ]
 
     def _mark_deleted(self, message_ids: set[int]) -> None:
         """Flag questions whose message is gone; their answers stay on disk."""
