@@ -139,6 +139,82 @@ class QuizStateTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.quiz().state["questions"]["100"]["answers"], {"2": "A"})
 
 
+class QuizDirectMessageTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sent: dict[int, list[str]] = {}
+        self.quiz = Quiz.Quiz(SimpleNamespace(create_dm=self.create_dm))
+        patch = mock.patch.object(Quiz, "DM_PAUSE_SECONDS", 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    async def create_dm(self, user: discord.Object) -> SimpleNamespace:
+        if user.id == 3:
+            raise RuntimeError("DMs are closed")
+
+        async def send(embed: discord.Embed) -> None:
+            self.sent.setdefault(user.id, []).append(embed.description)
+
+        return SimpleNamespace(send=send)
+
+    def add_question(self, number: int, answers: dict[str, str], **changes: object) -> None:
+        draft = Quiz._parse_draft(f"{number}. Ask{number}?\nA) one\nB) two", "B")
+        self.quiz.state["questions"][str(number)] = {
+            **draft, "guild_id": 9, "channel_id": 1, "revealed": True, "deleted": False,
+            "cleared": False, "answers": answers, **changes,
+        }
+
+    async def test_everyone_gets_only_their_own_finished_answers(self):
+        self.add_question(1, {"3": "A", "1": "B", "2": "A"})
+        self.add_question(2, {"1": "A"}, cleared=True)
+        self.add_question(3, {"1": "B", "4": "A"}, revealed=False)
+        self.add_question(4, {"5": "A"}, guild_id=8)
+        with self.assertLogs(Quiz.logger, "WARNING"):
+            result = await self.quiz._send_scores(SimpleNamespace(id=9, name="Server"))
+        self.assertEqual(result, (2, ["<@3>"]))
+        self.assertEqual(set(self.sent), {1, 2})
+        first, second = self.sent[1][0], self.sent[2][0]
+        self.assertIn("**1 of 2** right", first)
+        self.assertIn("✅ **Question 1:** Ask1?\nYour answer: **B)** two", first)
+        self.assertIn(
+            "❌ **Question 2:** Ask2?\nYour answer: **A)** one\nRight answer: **B)** two", first
+        )
+        self.assertNotIn("Ask3", first)
+        self.assertIn("**0 of 2** right", second)
+        self.assertIn("➖ **Question 2:** Ask2?\nYou didn't answer.", second)
+
+    async def test_long_results_are_split_within_the_embed_limit(self):
+        for number in range(30):
+            self.add_question(
+                number, {"1": "A"}, text="long " * 600, options=["one " * 200, "two " * 200]
+            )
+        await self.quiz._send_scores(SimpleNamespace(id=9, name="Server"))
+        pages = self.sent[1]
+        self.assertGreater(len(pages), 1)
+        self.assertLessEqual(max(map(len, pages)), Quiz.MAX_EMBED_DESCRIPTION_LEN)
+        self.assertEqual("".join(pages).count("❌"), 30)
+
+    async def test_nothing_is_sent_before_confirming_and_a_double_click_sends_once(self):
+        self.add_question(1, {"1": "B"})
+        self.add_question(2, {}, revealed=False)
+        response = SimpleNamespace(
+            send_message=mock.AsyncMock(), edit_message=mock.AsyncMock(), defer=mock.AsyncMock()
+        )
+        interaction = SimpleNamespace(
+            guild_id=9, guild=SimpleNamespace(id=9, name="Server"), response=response,
+            edit_original_response=mock.AsyncMock(),
+        )
+        await self.quiz.quiz_dmscores.callback(self.quiz, interaction)
+        notice, view = response.send_message.await_args.args[0], (
+            response.send_message.await_args.kwargs["view"]
+        )
+        self.assertIn("1 active or scheduled", notice)
+        self.assertEqual(self.sent, {})
+        await view.send.callback(interaction)
+        await view.send.callback(interaction)
+        self.assertEqual(len(self.sent[1]), 1)
+
+
 class QuizPermissionTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
     async def test_only_admins_and_listed_users_manage_the_quiz(self):
         quiz = Quiz.Quiz(SimpleNamespace())
@@ -147,6 +223,7 @@ class QuizPermissionTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
             (HERE, False, "quiz results", True),
             (1, False, "quiz post", False),
             (1, False, "quiz results", False),
+            (1, False, "quiz dmscores", False),
             (1, False, "scorecard", True),
         ):
             with self.subTest(user_id=user_id, administrator=administrator, command=command):
