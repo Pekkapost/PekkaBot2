@@ -71,7 +71,7 @@ In the [Discord Developer Portal](https://discord.com/developers/applications), 
 - **Server Members Intent** — turn **on**. Auto-roles need it to see members joining; without it the bot refuses to start.
 - **Message Content Intent** — leave **off** for the current slash-only setup. Only enable it later if you add prefix commands that need to read message text.
 
-For role assignment, the bot needs the **Manage Roles** permission, plus **Send Messages**, **Embed Links**, **Add Reactions**, and **Read Message History** in channels where it posts role menus. **Manage Messages** is optional; with it, the bot also clears reactions that no longer belong to a role (include these when generating `INVITE_URL`). Its own role must sit **above** every role it hands out in *Server Settings → Roles*.
+For role assignment, the bot needs the **Manage Roles** permission, plus **View Channel**, **Send Messages** and **Read Message History** in channels where it posts role menus. Older menus that still use reactions also need **Embed Links** and **Add Reactions**. **Manage Messages** is optional; with it, the bot also clears reactions that no longer belong to a role, and everyone's reactions when a menu switches to buttons (include these when generating `INVITE_URL`). Its own role must sit **above** every role it hands out in *Server Settings → Roles*.
 
 ### **4. Run**
 
@@ -90,7 +90,7 @@ The bot logs to `output.log` in the launch directory. Every line has a time, and
 | [Connection.py](Connection.py) | Bot entry point at the repo root. |
 | [config/BotConstants.py](config/BotConstants.py) | Holds the Discord token and exposes `get_token()` / `get_invite_url()`. |
 | [src/cogs/Invite.py](src/cogs/Invite.py) | `/invite` slash command that returns the bot's OAuth2 invite link. |
-| [src/cogs/Roles.py](src/cogs/Roles.py) | `/rolemenu` and `/autorole` command groups, the reaction role menus and their editor, the reaction listeners, and the on-join listener that applies auto-roles. |
+| [src/cogs/Roles.py](src/cogs/Roles.py) | `/roles` panel for admins, the role menus and the listeners for their buttons and reactions, and the on-join listener that applies auto-roles. |
 | [src/cogs/Quiz.py](src/cogs/Quiz.py) | `/quiz` panel for admins, the answer buttons under each posted question, and `/scorecard` for everyone. |
 | [data/](data/) | Auto-created at runtime. Holds `Roles.json` (per-server auto-roles and posted role menus) and `Quiz.json` (posted quiz questions and members' answers). |
 
@@ -123,37 +123,41 @@ To turn a cog off without deleting it, add its file name (without `.py`) to `DIS
 
 ## 🎀 $\color{#fda2f5}{\textbf{Commands}}$
 
-Every active slash command except `/scorecard` is **Administrator-only**: members without Administrator don't see the commands at all, and they can't be used in DMs. The bot also checks Administrator itself when a command runs, so changing a command's permissions in *Server Settings → Integrations* won't let non-admins use it. The one exception is `QUIZ_ADMIN_IDS`, described under **Quiz** below. Members only react to the public role menus and tap the quiz buttons the commands post.
+Every active slash command except `/scorecard` is **Administrator-only**: members without Administrator don't see the commands at all, and they can't be used in DMs. The bot also checks Administrator itself when a command runs, so changing a command's permissions in *Server Settings → Integrations* won't let non-admins use it. The one exception is `QUIZ_ADMIN_IDS`, described under **Quiz** below. Members only use the public role menus and the quiz buttons the commands post.
 
 ### **Roles (Administrator)**
 
-Reaction role menus via `/rolemenu` and automatic on-join roles via `/autorole`.
+Role menus members pick from, and roles every new member gets.
 
 | Command | Description |
 |---|---|
-| `/rolemenu create [channel] [title] [intro]` | Opens a menu where you pick up to 20 roles, then posts an embed in `channel` with one line per role and a reaction for each. Members react to get a role and remove their reaction to drop it. Each role starts with a letter emote (🇦, 🇧, …), and the editor opens right after so you can pick your own emotes. `title` defaults to *Pick your roles*; `intro` is optional text shown above the roles. |
-| `/rolemenu edit [menu]` | Pick a menu from the suggestions to open its editor: change which roles it offers, change a role's emote, edit the title and intro text, or delete the menu. Changes, including the reactions, go live immediately. |
-| `/autorole add` | Opens an embed showing the current auto-roles with a menu to pick more. New members get these roles when they join. |
-| `/autorole remove [role]` | Stop giving this role on join. Members who already have it keep it. |
-| `/autorole list` | Ephemeral embed of this server's auto-roles, flagging any the bot can't currently assign. |
+| `/roles` | Opens a private panel with the server's role menus and the roles new members get. Everything else is a button on it, listed below. |
+
+| Button on the panel | What it does |
+|---|---|
+| **New Menu** | Asks for a title, optional text, up to 18 roles and a channel, then shows a private preview. Nothing is posted until **Post**; **Change Emotes** and **Edit** change the preview, and **Discard** drops it. |
+| *Pick a menu to change it* | Opens a posted menu with **Change Emotes**, **Edit** (title, text and roles) and **Delete Menu**. Changes go live right away. |
+| **Switch To Buttons** | Only on menus from before the buttons, which use reactions. Turns the menu into buttons in place. Its reactions and their counts go away, and it can't go back. |
+| **Change Auto-Roles** | Sets which roles new members get. Members who are already here don't change. The panel marks any role the bot can't give right now. |
 
 You can only configure roles below your own highest role (the server owner is exempt), and never `@everyone` or integration-managed roles (bot, booster, subscription). Roles with moderator-level permissions (Administrator, Ban Members, Manage Roles, …) can't be auto-roles or offered in a role menu.
 
 **Sample output**
 
-After setting emotes, a menu looks like:
+A menu has one button per line, each with the role's emote and name:
 
 > **Pick your roles**
 > Choose the colour you want to show up as.
 >
-> 🔴 **@Red**
-> 🔵 **@Blue**
-> 📣 **@Announcements**
+> `🔴 Red`
+> `🔵 Blue`
+> `📣 Announcements`
 >
-> *React to get a role. Remove your reaction to drop it.*
-> 🔴 3  🔵 5  📣 12
+> *Tap to get a role. Tap again to drop it.*
 
-To change a role's emote, choose **Change a role's emote** in the editor. The popup has a dropdown of this server's emotes, so you don't need to remember names, and a box for any of Discord's built-in emoji: type its name like `:fire:` or paste it like 🔥. Each emote can be used for only one role per menu, and Discord checks it's a real emoji before it's saved. The intro text can include emotes by name the same way (`:pepehappy:`, `:fire:`). If a server emote and a built-in emoji share a name, the server emote wins.
+Every tap gets a private reply, like *You now have @Red. Tap it again to drop it.*, also when the bot can't give the role. Menus that still use reactions keep working as before: reacting gives the role, and removing the reaction drops it.
+
+**Change Emotes** has a dropdown of this server's emotes, so you don't need to remember names, and a box for any of Discord's built-in emoji: type its name like `:fire:` or paste it like 🔥. Roles on buttons can also go without an emote. In a menu with reactions, every role needs its own. Discord checks it's a real emoji before it's saved. The intro text can include emotes by name the same way (`:pepehappy:`, `:fire:`). If a server emote and a built-in emoji share a name, the server emote wins.
 
 ### **Quiz (Administrator, plus `/scorecard` for everyone)**
 
@@ -200,20 +204,21 @@ All answers are kept in `data/Quiz.json`. To cancel a question, delete its messa
 ## 🎀 $\color{#fda2f5}{\textbf{Limitations}}$
 
 - Slash-command updates take up to ~1 hour to globally propagate the first time. Set `SYNC_GUILD_ID` in [`Connection.py`](Connection.py) to your home guild's id for instant per-guild syncs while iterating.
-- Role menus offer at most 20 roles each (`MAX_MENU_ROLES`, Discord's limit on different reactions per message). Intro text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`). A server emote is stored as about 25 characters, so an emote-heavy intro can still exceed Discord's 4096-character embed limit; such edits are rejected with a message and nothing changes.
-- Reaction changes happen silently: the bot can't reply to a reaction, so if a role can't be given (for example it was moved above the bot's role), nothing happens for the member and the reason is logged to `output.log`.
+- A role menu holds up to 18 roles (`MAX_BUTTON_ROLES`), because Discord limits how much fits in one message with one button per line. Menus that still use reactions hold up to 20 and have to drop to 18 before they can switch. The private preview shows the first 15 (`MAX_PREVIEW_ROLES`).
+- Menu text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`). A server emote is stored as about 25 characters, so an emote-heavy text can still be too long; such edits are rejected with a message and nothing changes.
+- Menus that still use reactions are silent: the bot can't reply to a reaction, so if a role can't be given (for example it was moved above the bot's role), nothing happens for the member and the reason is logged to `output.log`.
 - Removing a reaction always removes the role, even if the member got that role some other way.
 - Built-in emoji names like `:fire:` are converted by the optional `emoji` package. If it isn't installed, the bot logs a warning at startup and built-in emoji have to be pasted instead. Its names mostly match Discord's, but a few differ, and skin-tone variants like `:thumbsup_tone2:` aren't recognised; paste those directly.
 - The emote dropdown lists up to 25 of this server's emotes, alphabetically. With more than that, type the emote's name (`:name:`) in the box instead.
-- The `/rolemenu create`, `/rolemenu edit`, and `/autorole add` menus stop responding after 5 minutes (`ADMIN_MENU_TIMEOUT_SECONDS`); run the command again.
+- The `/roles` panel lists links to the 10 newest menus, and its dropdown holds the 25 newest.
 - If the bot is offline when a quiz question should end or start, it catches up once it's back online. If an automatic reveal or post fails, it retries every 10 minutes (`RETRY_SECONDS`).
 - Starting a question `after last` is turned into a fixed time when you submit the form. If you later change that question's end time or reveal it early, the scheduled question still appears at the original time.
 - **DM scores** can't reach members who turned off DMs from the server or left it. It lists them for you afterwards. The DMs go out about one per second (`DM_PAUSE_SECONDS`), because Discord can block bots that open many at once.
-- The `/quiz` panel and its previews stop responding after 15 minutes without a click (`PANEL_TIMEOUT_SECONDS`); run the command again.
+- The `/quiz` and `/roles` panels and their previews stop responding after 15 minutes without a click (`PANEL_TIMEOUT_SECONDS`); run the command again.
 - A quiz question deleted while the bot is offline still shows as open until an admin tries to reveal it, because the bot never hears about the deletion.
 - Auto-roles apply only to members who join *after* the role is added; existing members aren't backfilled. Bot accounts never receive auto-roles.
 - In servers with Membership Screening (rules acceptance), auto-roles are held until the new member accepts the rules.
-- If an auto-role or menu role is later moved above the bot's role or given moderator permissions, it's skipped (auto-roles log to `output.log`; `/autorole list` flags it). Deleted roles are removed from auto-roles and menus automatically; a posted menu keeps showing a deleted role's line and reaction until it's next edited.
+- If an auto-role or menu role is later moved above the bot's role or given moderator permissions, it's skipped (auto-roles log to `output.log`; `/roles` marks it). Deleted roles are removed from auto-roles and menus automatically; a menu with reactions keeps showing a deleted role's line until it's next edited.
 
 ## 🎀 $\color{#fda2f5}{\textbf{Authors}}$
 
