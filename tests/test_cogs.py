@@ -26,6 +26,35 @@ def pacific(*parts: int) -> int:
     return int(datetime(*parts, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp())
 
 
+def fake_interaction() -> SimpleNamespace:
+    """A click in the quiz panel that remembers what was sent back."""
+    done = mock.Mock(return_value=False)
+
+    async def defer() -> None:
+        done.return_value = True
+
+    return SimpleNamespace(
+        id=5, guild_id=9, guild=SimpleNamespace(id=9, name="Server"),
+        response=SimpleNamespace(
+            send_message=mock.AsyncMock(), edit_message=mock.AsyncMock(),
+            send_modal=mock.AsyncMock(), defer=defer, is_done=done,
+        ),
+        edit_original_response=mock.AsyncMock(),
+    )
+
+
+def texts(view: discord.ui.LayoutView) -> str:
+    return "\n".join(
+        item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay)
+    )
+
+
+def buttons(view: discord.ui.LayoutView) -> dict[str, discord.ui.Button]:
+    return {
+        item.label: item for item in view.walk_children() if isinstance(item, discord.ui.Button)
+    }
+
+
 class TemporaryData(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -197,33 +226,188 @@ class QuizDirectMessageTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
     async def test_nothing_is_sent_before_confirming_and_a_double_click_sends_once(self):
         self.add_question(1, {"1": "B"})
         self.add_question(2, {}, revealed=False)
-        response = SimpleNamespace(
-            send_message=mock.AsyncMock(), edit_message=mock.AsyncMock(), defer=mock.AsyncMock()
-        )
-        interaction = SimpleNamespace(
-            guild_id=9, guild=SimpleNamespace(id=9, name="Server"), response=response,
-            edit_original_response=mock.AsyncMock(),
-        )
-        await self.quiz.quiz_dmscores.callback(self.quiz, interaction)
+        interaction = fake_interaction()
+        response = interaction.response
+        await Quiz.OverviewView(self.quiz, 9)._dm_scores(interaction)
         notice, view = response.send_message.await_args.args[0], (
             response.send_message.await_args.kwargs["view"]
         )
-        self.assertIn("1 active or scheduled", notice)
+        self.assertIn("1 open or scheduled", notice)
         self.assertEqual(self.sent, {})
         await view.send.callback(interaction)
         await view.send.callback(interaction)
         self.assertEqual(len(self.sent[1]), 1)
 
 
+class QuizLayoutTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.message = SimpleNamespace(
+            edit=mock.AsyncMock(),
+            reply=mock.AsyncMock(return_value=SimpleNamespace(jump_url="link")),
+        )
+        self.channel = SimpleNamespace(
+            id=1, mention="#quiz", guild=SimpleNamespace(id=9),
+            send=mock.AsyncMock(return_value=SimpleNamespace(id=100, jump_url="link")),
+            get_partial_message=lambda _: self.message,
+        )
+        self.quiz = Quiz.Quiz(SimpleNamespace(get_channel=lambda _: self.channel))
+
+    def assert_fits_discord(self, view: discord.ui.LayoutView) -> None:
+        self.assertLessEqual(view.content_length(), Quiz.MAX_LAYOUT_LEN)
+        self.assertLessEqual(view.total_children_count, 40)
+        self.assertTrue(view.to_components())
+
+    def draft(self, options: list[str], text: str = "Which?") -> Quiz.QuizDraft:
+        lines = [f"{letter}) {option}" for letter, option in zip(Quiz.LETTERS, options)]
+        draft = Quiz._parse_draft("\n".join([text, *lines]), "B) " + options[1] + ". Because.")
+        return {**draft, "ends_at": Quiz._now() + 9999}
+
+    def test_options_are_listed_above_letter_buttons(self):
+        view = Quiz.QuestionView(self.quiz, self.draft(["1.5 times", "two\nlines"]))
+        self.assertEqual(list(buttons(view)), ["A", "B"])
+        self.assertIn("**A)** 1.5 times\n**B)** two\nlines", texts(view))
+
+    def test_open_question_does_not_give_the_answer_away(self):
+        view = Quiz.QuestionView(self.quiz, self.draft(["one", "two"]))
+        self.assertEqual(len({button.style for button in buttons(view).values()}), 1)
+        self.assertNotIn("✅", texts(view))
+        self.assertNotIn("Because", texts(view))
+
+    def test_explanation_does_not_repeat_the_option(self):
+        for explanation, expected in {
+            "Two. Because": "## ✅ B) two\nBecause",
+            "two": "## ✅ B) two",
+            "Two times is right": "## ✅ B) two\nTwo times is right",
+        }.items():
+            with self.subTest(explanation):
+                draft = {**self.draft(["one", "two"]), "explanation": explanation}
+                self.assertEqual(Quiz._answer_text(draft, 999), expected)
+
+    async def test_reveal_replaces_an_old_embed_and_marks_the_answer(self):
+        await self.quiz._post_question(self.channel, self.draft(["one", "two"]))
+        interaction = fake_interaction()
+        question = self.quiz.state["questions"]["100"]
+        await Quiz.ManageQuestionView(self.quiz, "100", question)._reveal(interaction)
+        edit = self.message.edit.await_args.kwargs
+        self.assertIsNone(edit["embed"])
+        styles = {label: button.style for label, button in buttons(edit["view"]).items()}
+        self.assertEqual(styles["B"], discord.ButtonStyle.success)
+        self.assertEqual(styles["A"], discord.ButtonStyle.secondary)
+        self.assertTrue(all(button.disabled for button in buttons(edit["view"]).values()))
+        self.assertIn("## ✅ B) two", texts(self.message.reply.await_args.kwargs["view"]))
+        self.assertNotIn(
+            "Reveal now", buttons(interaction.edit_original_response.await_args.kwargs["view"])
+        )
+
+    async def test_the_largest_question_fits_on_every_screen(self):
+        options = [f"{'long ' * 25}{letter}" for letter in Quiz.LETTERS]
+        draft = self.draft(options, text="w" * 1600)
+        draft["explanation"] = "e" * Quiz.MAX_ANSWER_LEN
+        await self.quiz._post_question(self.channel, draft)
+        record = self.quiz.state["questions"]["100"]
+        record["answers"] = {str(HERE + i): Quiz.LETTERS[i % 10] for i in range(500)}
+        for number in range(25):
+            self.quiz.state["questions"][str(HERE + number)] = {
+                **record, "number": 999999, "revealed": number % 2 == 0, "guild_id": 9,
+            }
+        self.quiz._schedule_question(5, self.channel, Quiz._now(), draft)
+        form = Quiz.QuestionForm(self.channel, "q", "a")
+        for view in (
+            Quiz.QuestionView(self.quiz, draft),
+            Quiz.QuestionView(self.quiz, draft, revealed=True),
+            Quiz.RevealView(draft),
+            Quiz.DraftView(self.quiz, form, draft),
+            Quiz.ManageQuestionView(self.quiz, "100", record, "n" * 150),
+            Quiz.ManageQuestionView(self.quiz, "5", self.quiz.state["scheduled"]["5"]),
+            *(Quiz.OverviewView(self.quiz, 9, page, "n" * 200) for page in range(3)),
+        ):
+            with self.subTest(type(view).__name__):
+                self.assert_fits_discord(view)
+
+    async def test_panel_lists_clears_and_pages(self):
+        empty = Quiz.OverviewView(self.quiz, 9)
+        self.assertEqual(
+            [label for label, button in buttons(empty).items() if not button.disabled],
+            ["New question"],
+        )
+        await self.quiz._post_question(self.channel, self.draft(["one", "two"]))
+        record = self.quiz.state["questions"].pop("100")
+        for number in range(12):
+            self.quiz.state["questions"][str(number)] = {
+                **record, "number": number, "revealed": number > 0, "answers": {"1": "B"},
+            }
+        self.quiz.state["questions"]["99"] = {**record, "guild_id": 8, "number": 99}
+        first = Quiz.OverviewView(self.quiz, 9)
+        self.assertIn("**Open (1)**", texts(first))
+        self.assertIn("**Finished (11)**", texts(first))
+        self.assertIn("**11 of 11** <@1>", texts(first))
+        self.assertNotIn("Question 99", texts(first))
+        self.assertTrue(buttons(first)["Previous page"].disabled)
+        self.assertTrue(buttons(Quiz.OverviewView(self.quiz, 9, 1))["Next page"].disabled)
+        interaction = fake_interaction()
+        await first._clear(interaction)
+        cleared = interaction.response.edit_message.await_args.kwargs["view"]
+        self.assertIn("**Open (1)**", texts(cleared))
+        self.assertNotIn("Finished (", texts(cleared))
+        self.assertIn("11 of 11", self.quiz._scorecard_embed(9, 1).description)
+
+    async def test_form_previews_then_posts_once(self):
+        panel = Quiz.OverviewView(self.quiz, 9)
+        self.channel.permissions_for = lambda _: discord.Permissions.all()
+        self.channel.guild.me = None
+
+        async def submit(**typed: str) -> discord.ui.LayoutView:
+            modal = Quiz.QuestionModal(panel, Quiz.QuestionForm())
+            self.assertTrue(modal.to_dict())
+            modal.channel_input = SimpleNamespace(
+                values=[SimpleNamespace(resolve=lambda: self.channel)]
+            )
+            for name in ("question", "answer", "starts", "ends"):
+                setattr(modal, f"{name}_input", SimpleNamespace(value=typed.get(name, "")))
+            interaction = fake_interaction()
+            await modal.on_submit(interaction)
+            return interaction.response.edit_message.await_args.kwargs["view"]
+
+        good = {"question": "Which?\nA) one\nB) two", "answer": "B"}
+        for bad in ({"answer": "C"}, {"starts": "soon"}, {"starts": "after last"}, {"ends": "9"}):
+            with self.subTest(bad):
+                view = await submit(**{**good, **bad})
+                self.assertIn("Nothing was posted", texts(view))
+                self.assertEqual(list(buttons(view)), ["Edit", "Discard"])
+        view = await submit(**good)
+        self.assertEqual(view.draft["ends_at"], Quiz._next_midnight(Quiz._now()))
+        await view._post(fake_interaction())
+        await view._post(fake_interaction())
+        self.assertEqual(self.channel.send.await_count, 1)
+        scheduled = await submit(**good, starts="after last", ends="off")
+        self.assertIn("Schedule", buttons(scheduled))
+        interaction = fake_interaction()
+        await scheduled._post(interaction)
+        self.assertEqual(self.channel.send.await_count, 1)
+        self.assertEqual(list(self.quiz.state["scheduled"]), ["5"])
+        detail = Quiz.ManageQuestionView(self.quiz, "5", self.quiz.state["scheduled"]["5"])
+        await detail._cancel(fake_interaction())
+        self.assertEqual(self.quiz.state["scheduled"], {})
+
+    async def test_end_time_is_set_for_one_or_all_open_questions(self):
+        await self.quiz._post_question(self.channel, self.draft(["one", "two"]))
+        questions = self.quiz.state["questions"]
+        questions["101"] = {**questions["100"]}
+        self.assertIn("1 open question", await self.quiz._set_end_time(9, None, "101"))
+        self.assertIsNone(questions["101"]["ends_at"])
+        self.assertIsNotNone(questions["100"]["ends_at"])
+        self.assertIn("2 open questions", await self.quiz._set_end_time(9, None, None))
+        self.assertIsNone(questions["100"]["ends_at"])
+
+
 class QuizPermissionTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
     async def test_only_admins_and_listed_users_manage_the_quiz(self):
         quiz = Quiz.Quiz(SimpleNamespace())
         for user_id, administrator, command, allowed in (
-            (1, True, "quiz post", True),
-            (HERE, False, "quiz results", True),
-            (1, False, "quiz post", False),
-            (1, False, "quiz results", False),
-            (1, False, "quiz dmscores", False),
+            (1, True, "quiz", True),
+            (HERE, False, "quiz", True),
+            (1, False, "quiz", False),
             (1, False, "scorecard", True),
         ):
             with self.subTest(user_id=user_id, administrator=administrator, command=command):
@@ -235,6 +419,9 @@ class QuizPermissionTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
                 )
                 with mock.patch.object(Quiz, "QUIZ_ADMIN_IDS", {HERE}):
                     self.assertIs(await quiz.interaction_check(interaction), allowed)
+                    if command == "quiz":
+                        panel = Quiz.PanelView(quiz)
+                        self.assertIs(await panel.interaction_check(interaction), allowed)
 
 
 class RoleMenuEmoteTest(unittest.IsolatedAsyncioTestCase):
