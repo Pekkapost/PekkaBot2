@@ -135,9 +135,9 @@ Role menus members pick from, and roles every new member gets.
 
 | Button on the panel | What it does |
 |---|---|
-| **New Menu** | Asks for a title, optional text, up to 18 roles and a channel, then shows a private preview. Nothing is posted until **Post**; **Change Emotes** and **Edit** change the preview, and **Discard** drops it. |
+| **New Menu** | Asks for a title, optional text, up to 20 roles and a channel, then shows a private preview. Nothing is posted until **Post**; **Change Emotes** and **Edit** change the preview, and **Discard** drops it. |
 | *Pick a menu to change it* | Opens a posted menu with **Change Emotes**, **Edit** (title, text and roles) and **Delete Menu**. Changes go live right away. |
-| **Switch To Buttons** | Only on menus from before the buttons, which use reactions. Turns the menu into buttons in place. Its reactions and their counts go away, and it can't go back. |
+| **Switch To Buttons**, **Switch All To Buttons** | Only for menus from before the buttons, which use reactions. Turns one menu, or all of them, into buttons in place, after a question. The reactions and their counts go away, and a menu can't go back. Letter emotes from when the menu was made are dropped. |
 | **Change Auto-Roles** | Sets which roles new members get. Members who are already here don't change. The panel marks any role the bot can't give right now. |
 
 You can only configure roles below your own highest role (the server owner is exempt), and never `@everyone` or integration-managed roles (bot, booster, subscription). Roles with moderator-level permissions (Administrator, Ban Members, Manage Roles, …) can't be auto-roles or offered in a role menu.
@@ -154,6 +154,8 @@ A menu has one button per line, each with the role's emote and name:
 > `📣 Announcements`
 >
 > *Tap to get a role. Tap again to drop it.*
+
+If any role has a colour, a line above the buttons names the roles in their colours, because Discord always shows button text in grey.
 
 Every tap gets a private reply, like *You now have @Red. Tap it again to drop it.*, also when the bot can't give the role. Menus that still use reactions keep working as before: reacting gives the role, and removing the reaction drops it.
 
@@ -204,7 +206,9 @@ All answers are kept in `data/Quiz.json`. To cancel a question, delete its messa
 ## 🎀 $\color{#fda2f5}{\textbf{Limitations}}$
 
 - Slash-command updates take up to ~1 hour to globally propagate the first time. Set `SYNC_GUILD_ID` in [`Connection.py`](Connection.py) to your home guild's id for instant per-guild syncs while iterating.
-- A role menu holds up to 18 roles (`MAX_BUTTON_ROLES`), because Discord limits how much fits in one message with one button per line. Menus that still use reactions hold up to 20 and have to drop to 18 before they can switch. The private preview shows the first 15 (`MAX_PREVIEW_ROLES`).
+- A role menu holds up to 20 roles (`MAX_MENU_ROLES`). Discord limits how much fits in one message, so roles after the first 18 (`MAX_ROLES_PER_MESSAGE`) go in a second message. For a menu that switches from reactions, that message lands at the bottom of the channel. The private preview shows the first 15 roles (`MAX_PREVIEW_ROLES`).
+- Without **Manage Messages** in a channel, a menu that switches to buttons there keeps members' old reactions, which do nothing. The bot says so before the switch.
+- A button stays on its menu while the bot can't give its role, for example because the role was moved above the bot's. Tapping it then says so.
 - Menu text is capped at 750 typed characters (`MAX_MENU_INTRO_LEN`). A server emote is stored as about 25 characters, so an emote-heavy text can still be too long; such edits are rejected with a message and nothing changes.
 - Menus that still use reactions are silent: the bot can't reply to a reaction, so if a role can't be given (for example it was moved above the bot's role), nothing happens for the member and the reason is logged to `output.log`.
 - Removing a reaction always removes the role, even if the member got that role some other way.

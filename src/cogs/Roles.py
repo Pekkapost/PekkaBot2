@@ -9,10 +9,11 @@ Slash command (Administrator-only, and hidden from everyone else):
 role, tapping it again drops it, and the member gets a private reply either
 way. The buttons are handled in `on_interaction` from the role id in their
 custom id, so menus keep working across restarts. A new menu is shown as a
-private preview first; changes to a posted one go live right away.
+private preview first; changes to a posted one go live right away. Roles that
+don't fit in one message continue in a second one.
 
 **Reaction menus.** Menus posted before the buttons use one emote reaction per
-role, and keep doing so until an admin picks **Switch To Buttons**. Reacting
+role, and keep doing so until an admin switches them to buttons. Reacting
 gives the role; removing the reaction takes it away. They are handled with the
 raw events, so they need no message cache either.
 
@@ -74,6 +75,8 @@ class RoleMenu(TypedDict):
     role_emojis: dict[str, str]
     # Missing on menus from before the buttons, which use reactions.
     buttons: NotRequired[bool]
+    # The second message of a button menu, when its roles don't fit in one.
+    more_id: NotRequired[int]
 
 
 # ---------------------------------------------------------------------------
@@ -84,13 +87,13 @@ DATA_FILE = "Roles.json"
 
 EMBED_COLOUR = discord.Colour(0xFDA2F5)
 
+# Discord allows 20 distinct reactions per message. Button menus keep the same limit.
+MAX_MENU_ROLES = 20
 # Discord allows 40 components per message. A menu takes two per role (a row and
 # its button) and three for the box, the text and the footer.
-MAX_BUTTON_ROLES = 18
+MAX_ROLES_PER_MESSAGE = 18
 # The editor adds a notice and a row of up to five buttons to the menu it shows.
 MAX_PREVIEW_ROLES = 15
-# Discord allows 20 distinct reactions per message.
-MAX_REACTION_ROLES = 20
 # Discord's cap on options and on picked values in one dropdown.
 MAX_PICKED_ROLES = 25
 # How many menus the panel lists with a link, to stay within Discord's text limit.
@@ -99,8 +102,10 @@ MAX_LISTED_MENUS = 10
 # Discord's cap on what an admin types into the pop-up is higher, but expanding
 # `:emote:` shortcodes can grow the text a lot, so it's checked again when saving.
 MAX_MENU_INTRO_LEN = 750
-# Discord allows 4000 characters per message; the editor needs both of these to fit.
-MAX_MENU_TEXT_LEN = 2900
+# Discord allows 4000 characters per message, and the role names and footer need room.
+MAX_MENU_TEXT_LEN = 3400
+# The editor shows the menu and a notice in one message, so it cuts long texts.
+MAX_PREVIEW_TEXT_LEN = 2400
 MAX_NOTICE_LEN = 1000
 # Reaction menus are embeds, which have room for more.
 MAX_EMBED_DESCRIPTION_LEN = 4096
@@ -345,8 +350,14 @@ def _parse_emote(raw: str, guild: discord.Guild) -> tuple[str | None, str | None
 # ---- menus ----
 
 def _menu_roles(menu: RoleMenu, guild: discord.Guild) -> list[discord.Role]:
-    """The menu's roles the bot can currently hand out, in stored order."""
-    return [role for role in map(guild.get_role, menu["role_ids"]) if _is_usable(role)]
+    """
+    The menu's roles to show, in stored order.
+
+    A button stays while the bot can't give its role, and says so when tapped.
+    Otherwise a redraw would drop it, and nothing would bring it back.
+    """
+    roles = [role for role in map(guild.get_role, menu["role_ids"]) if role is not None]
+    return roles if menu.get("buttons") else [role for role in roles if _is_usable(role)]
 
 
 def _fill_default_emojis(menu: RoleMenu) -> None:
@@ -373,14 +384,26 @@ def _menu_embed(menu: RoleMenu, roles: list[discord.Role]) -> discord.Embed:
     return embed
 
 
+def _role_row(role: discord.Role, menu: RoleMenu, guild: discord.Guild) -> discord.ui.ActionRow:
+    emote = menu["role_emojis"].get(str(role.id))
+    return discord.ui.ActionRow(discord.ui.Button(
+        label=role.name[:80],
+        emoji=emote if _can_show(emote, guild) else None,
+        custom_id=f"role:{role.id}",
+    ))
+
+
 def _menu_box(
-    menu: RoleMenu, guild: discord.Guild, max_buttons: int = MAX_BUTTON_ROLES
+    menu: RoleMenu,
+    guild: discord.Guild,
+    max_roles: int = MAX_ROLES_PER_MESSAGE,
+    max_text: int = MAX_MENU_TEXT_LEN,
 ) -> discord.ui.Container:
     """The menu as members see it. Reaction menus only look like this in the editor."""
     roles = _menu_roles(menu, guild)
     text = f"## {menu['title']}"
     if not menu.get("buttons"):
-        text = f"{text}\n{_menu_embed(menu, roles).description or ''}"[:MAX_MENU_TEXT_LEN]
+        text = f"{text}\n{_menu_embed(menu, roles).description or ''}"[:max_text]
         return discord.ui.Container(
             discord.ui.TextDisplay(text),
             discord.ui.TextDisplay(f"-# {REACTION_FOOTER}"),
@@ -388,25 +411,67 @@ def _menu_box(
         )
     if menu["description"]:
         text += f"\n{menu['description']}"
-    box = discord.ui.Container(
-        discord.ui.TextDisplay(text[:MAX_MENU_TEXT_LEN]), accent_colour=EMBED_COLOUR
+    text = text[:max_text]
+    if any(role.colour.value for role in roles):
+        # Button text is always grey, so this is where members see the colours.
+        text += "\n" + " ".join(role.mention for role in roles)
+    return discord.ui.Container(
+        discord.ui.TextDisplay(text),
+        *(_role_row(role, menu, guild) for role in roles[:max_roles]),
+        discord.ui.TextDisplay(f"-# {BUTTON_FOOTER}"),
+        accent_colour=EMBED_COLOUR,
     )
-    for role in roles[:max_buttons]:
-        emote = menu["role_emojis"].get(str(role.id))
-        box.add_item(discord.ui.ActionRow(discord.ui.Button(
-            label=role.name[:80],
-            emoji=emote if _can_show(emote, guild) else None,
-            custom_id=f"role:{role.id}",
-        )))
-    box.add_item(discord.ui.TextDisplay(f"-# {BUTTON_FOOTER}"))
-    return box
 
 
-def _menu_view(menu: RoleMenu, guild: discord.Guild) -> discord.ui.LayoutView:
-    """The message of a button menu. `Roles.on_interaction` handles its buttons."""
-    view = discord.ui.LayoutView(timeout=None)
-    view.add_item(_menu_box(menu, guild))
-    return view
+def _menu_views(menu: RoleMenu, guild: discord.Guild) -> list[discord.ui.LayoutView]:
+    """The one or two messages of a button menu. `Roles.on_interaction` handles the buttons."""
+    boxes = [_menu_box(menu, guild)]
+    rest = _menu_roles(menu, guild)[MAX_ROLES_PER_MESSAGE:]
+    if rest:
+        boxes.append(discord.ui.Container(
+            discord.ui.TextDisplay(f"-# More from {menu['title']}"),
+            *(_role_row(role, menu, guild) for role in rest),
+            accent_colour=EMBED_COLOUR,
+        ))
+    views = []
+    for box in boxes:
+        view = discord.ui.LayoutView(timeout=None)
+        view.add_item(box)
+        views.append(view)
+    return views
+
+
+def _as_buttons(menu: RoleMenu) -> RoleMenu:
+    """A copy of a reaction menu with buttons, which don't need the letters it started with."""
+    emotes = {
+        role_id: emote for role_id, emote in menu["role_emojis"].items()
+        if emote not in _DEFAULT_EMOJIS
+    }
+    return {**copy.deepcopy(menu), "buttons": True, "role_emojis": emotes}
+
+
+def _switch_warning(menus: list[RoleMenu], guild: discord.Guild) -> str:
+    """What an admin should know before these reaction menus get buttons."""
+    text = (
+        "The reactions and their counts go away, and a menu can't go back to reactions. "
+        "Members keep the roles they have."
+    )
+    channels = {guild.get_channel_or_thread(menu["channel_id"]) for menu in menus} - {None}
+    locked = sorted(
+        channel.mention for channel in channels
+        if not channel.permissions_for(guild.me).manage_messages
+    )
+    if locked:
+        text += (
+            f"\n⚠️ I don't have **Manage Messages** in {', '.join(locked)}. Give me that first, "
+            "or members' old reactions stay on the menu and do nothing."
+        )
+    if any(len(_menu_roles(_as_buttons(menu), guild)) > MAX_ROLES_PER_MESSAGE for menu in menus):
+        text += (
+            f"\nRoles after the first {MAX_ROLES_PER_MESSAGE} go in a second message at the "
+            "bottom of the channel."
+        )
+    return text
 
 
 def _menu_link(message_id: int, menu: RoleMenu) -> str:
@@ -433,12 +498,6 @@ def _menu_problem(menu: RoleMenu, guild: discord.Guild) -> str | None:
         return "A menu needs at least one role I can give."
     if not menu.get("buttons"):
         length, limit = len(_menu_embed(menu, roles).description), MAX_EMBED_DESCRIPTION_LEN
-    elif len(menu["role_ids"]) > MAX_BUTTON_ROLES:
-        return (
-            f"A menu with buttons holds {MAX_BUTTON_ROLES} roles, and this one has "
-            f"{len(menu['role_ids'])}. "
-            "Remove some with Edit, or put them in a second menu."
-        )
     else:
         length, limit = len(f"{menu['title']}{menu['description'] or ''}") + 4, MAX_MENU_TEXT_LEN
     if length > limit:
@@ -595,16 +654,69 @@ class OverviewView(PanelView):
         if menus:
             # shortcut: a dropdown holds 25, so older menus need paging once a server has more.
             self.add_item(discord.ui.ActionRow(MenuSelect(menus[:MAX_PICKED_ROLES], guild)))
-        self.add_item(discord.ui.ActionRow(
+        buttons = [
             PanelButton("New Menu", self._new_menu, discord.ButtonStyle.success),
             PanelButton("Change Auto-Roles", self._change_auto_roles),
-        ))
+        ]
+        if cog._reaction_menus(guild.id):
+            buttons.append(PanelButton("Switch All To Buttons", self._ask_switch_all))
+        self.add_item(discord.ui.ActionRow(*buttons))
 
     async def _new_menu(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(MenuModal(self, interaction.guild))
 
     async def _change_auto_roles(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(AutoRolesModal(self, interaction.guild))
+
+    async def _ask_switch_all(self, interaction: discord.Interaction) -> None:
+        await self._show(interaction, SwitchAllView(self.cog, interaction.guild))
+
+
+class SwitchAllView(PanelView):
+    """The question before every reaction menu gets buttons, because that can't be undone."""
+
+    def __init__(self, cog: "Roles", guild: discord.Guild):
+        super().__init__(cog)
+        menus = [menu for _, menu in cog._reaction_menus(guild.id)]
+        what = "1 menu" if len(menus) == 1 else f"{len(menus)} menus"
+        self.add_item(discord.ui.TextDisplay(
+            f"Switch {what} to buttons? {_switch_warning(menus, guild)}"[:MAX_NOTICE_LEN]
+        ))
+        self.add_item(discord.ui.ActionRow(
+            PanelButton("Switch All To Buttons", self._switch_all, discord.ButtonStyle.success),
+            PanelButton("Keep Reactions", self._back),
+        ))
+
+    async def _switch_all(self, interaction: discord.Interaction) -> None:
+        # Stop first so a double click can't switch the menus twice.
+        if self.is_finished():
+            await interaction.response.defer()
+            return
+        self.stop()
+        waiting = PanelView(self.cog)
+        waiting.add_item(discord.ui.TextDisplay("Switching the menus. This can take a minute."))
+        await self._show(interaction, waiting)
+        guild = interaction.guild
+        switched, problems = 0, []
+        for message_id, _ in self.cog._reaction_menus(guild.id):
+            # Read again each time, because each menu can take several seconds.
+            menu = self.cog.state["menus"].get(str(message_id))
+            if menu is None or menu.get("buttons"):
+                continue
+            updated = _as_buttons(menu)
+            problem = _menu_problem(updated, guild) or await self.cog._push_menu(
+                guild, message_id, updated
+            )
+            now = self.cog.state["menus"].get(str(message_id))
+            if now is None:
+                problem = "Its message was deleted, so I removed the menu."
+            elif now.get("buttons"):
+                switched += 1
+            if problem:
+                title = discord.utils.escape_markdown(menu["title"][:80])
+                problems.append(f"**{title}:** {problem}")
+        done = "1 menu uses" if switched == 1 else f"{switched} menus use"
+        await self._back(interaction, "\n".join([f"{done} buttons now.", *problems]))
 
 
 class MenuEditorView(PanelView):
@@ -637,10 +749,7 @@ class MenuEditorView(PanelView):
                 PanelButton("Keep It", self._reload),
             ]
         elif confirming == "switch":
-            notice = (
-                "Switch this menu to buttons? Its reactions and their counts go away, and "
-                "it can't go back to reactions. Members keep the roles they have."
-            )
+            notice = f"Switch this menu to buttons? {_switch_warning([menu], guild)}"
             buttons = [
                 PanelButton("Switch To Buttons", self._switch, discord.ButtonStyle.success),
                 PanelButton("Keep Reactions", self._reload),
@@ -673,7 +782,7 @@ class MenuEditorView(PanelView):
                 f"of {count} roles."
             )
         self.add_item(discord.ui.TextDisplay(notice.strip()[:MAX_NOTICE_LEN]))
-        self.add_item(_menu_box(menu, guild, MAX_PREVIEW_ROLES))
+        self.add_item(_menu_box(menu, guild, MAX_PREVIEW_ROLES, MAX_PREVIEW_TEXT_LEN))
         self.add_item(discord.ui.ActionRow(*buttons))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -739,13 +848,10 @@ class MenuEditorView(PanelView):
             return
         await interaction.response.defer()
         try:
-            message = await channel.send(
-                view=_menu_view(self.menu, guild), allowed_mentions=_NO_MENTIONS
-            )
+            await self.cog._post_menu(channel, self.menu)
         except discord.HTTPException as e:
             await self._reload(interaction, f"{_refusal(e)} The menu wasn't posted.")
             return
-        self.cog._register_menu(message.id, self.menu)
         await self._back(interaction, f"Posted in {channel.mention}.")
 
     async def _discard(self, interaction: discord.Interaction) -> None:
@@ -762,12 +868,11 @@ class MenuEditorView(PanelView):
 
     async def _ask_switch(self, interaction: discord.Interaction) -> None:
         # Checked first, so nobody confirms a switch that can't happen.
-        problem = _menu_problem({**self.menu, "buttons": True}, interaction.guild)
+        problem = _menu_problem(_as_buttons(self.menu), interaction.guild)
         await self._reload(interaction, problem or "", confirming=None if problem else "switch")
 
     async def _switch(self, interaction: discord.Interaction) -> None:
-        updated = {**copy.deepcopy(self.menu), "buttons": True}
-        await self.apply(interaction, "This menu uses buttons now.", updated)
+        await self.apply(interaction, "This menu uses buttons now.", _as_buttons(self.menu))
 
     async def _ask_delete(self, interaction: discord.Interaction) -> None:
         await self._reload(interaction, confirming="delete")
@@ -776,9 +881,8 @@ class MenuEditorView(PanelView):
         channel = interaction.guild.get_channel_or_thread(self.menu["channel_id"])
         if channel is not None:
             try:
-                await channel.get_partial_message(self.message_id).delete()
-            except discord.NotFound:
-                pass
+                await self.cog._delete_message(channel, self.menu.get("more_id"))
+                await self.cog._delete_message(channel, self.message_id)
             except discord.HTTPException as e:
                 await self._reload(interaction, f"{_refusal(e)} The menu wasn't deleted.")
                 return
@@ -807,7 +911,6 @@ class MenuModal(_PanelModal, title="Role menu"):
         super().__init__(panel)
         self.menu = menu
         is_posted = menu is not None and panel.message_id is not None
-        by_reaction = menu is not None and not menu.get("buttons")
         self.title_input = discord.ui.TextInput(
             default=menu["title"] if menu else DEFAULT_MENU_TITLE, max_length=256
         )
@@ -819,7 +922,7 @@ class MenuModal(_PanelModal, title="Role menu"):
         )
         self.roles_input = discord.ui.RoleSelect(
             placeholder="Pick roles members can give themselves",
-            max_values=MAX_REACTION_ROLES if by_reaction else MAX_BUTTON_ROLES,
+            max_values=MAX_MENU_ROLES,
             default_values=(
                 [role for role in map(guild.get_role, menu["role_ids"]) if role] if menu else []
             ),
@@ -1107,23 +1210,22 @@ class Roles(commands.Cog):
         # Reaction menus keep showing the deleted role's line and reaction until
         # the next edit; reacting with it does nothing.
         self._forget_auto_role(role.guild.id, role.id)
-        changed = [
-            (message_id, menu) for message_id, menu in self._guild_menus(role.guild.id)
-            if role.id in menu["role_ids"]
-        ]
-        for _, menu in changed:
-            menu["role_ids"].remove(role.id)
-            menu["role_emojis"].pop(str(role.id), None)
+        changed = []
+        for message_id, menu in self._guild_menus(role.guild.id):
+            if role.id in menu["role_ids"]:
+                menu["role_ids"].remove(role.id)
+                menu["role_emojis"].pop(str(role.id), None)
+                changed.append(message_id)
         if changed:
             _save_state(self.state)
         await self._redraw_buttons(role.guild, changed)
 
     @commands.Cog.listener()
     async def on_guild_role_update(self, before: discord.Role, after: discord.Role) -> None:
-        # A button shows the name as text, unlike the mention in a reaction menu.
-        if before.name != after.name:
+        # A button shows the name as text, unlike a mention. The first colour adds a line.
+        if before.name != after.name or before.colour != after.colour:
             await self._redraw_buttons(after.guild, [
-                (message_id, menu) for message_id, menu in self._guild_menus(after.guild.id)
+                message_id for message_id, menu in self._guild_menus(after.guild.id)
                 if after.id in menu["role_ids"]
             ])
 
@@ -1186,7 +1288,7 @@ class Roles(commands.Cog):
     # -----------------------------------------------------------------------
 
     def _guild_menus(self, guild_id: int) -> list[tuple[int, RoleMenu]]:
-        """This server's menus with their message ids, newest first."""
+        """This server's menus with their (first) message ids, newest first."""
         return sorted(
             (
                 (int(message_id), menu) for message_id, menu in self.state["menus"].items()
@@ -1196,13 +1298,28 @@ class Roles(commands.Cog):
             reverse=True,
         )
 
+    def _reaction_menus(self, guild_id: int) -> list[tuple[int, RoleMenu]]:
+        return [entry for entry in self._guild_menus(guild_id) if not entry[1].get("buttons")]
+
+    def _find_menu(self, message_id: int) -> RoleMenu | None:
+        """The menu that a message belongs to, whether it's the first or the second one."""
+        menus = self.state["menus"]
+        return menus.get(str(message_id)) or next(
+            (menu for menu in menus.values() if menu.get("more_id") == message_id), None
+        )
+
     def _register_menu(self, message_id: int, menu: RoleMenu) -> None:
         self.state["menus"][str(message_id)] = menu
         _save_state(self.state)
 
     def _forget_menus(self, message_ids: set[int]) -> None:
-        removed = [mid for mid in map(str, message_ids) if self.state["menus"].pop(mid, None)]
-        if removed:
+        """Drop deleted messages. A lost second message is posted again with the next change."""
+        menus = self.state["menus"]
+        removed = [mid for mid in map(str, message_ids) if menus.pop(mid, None)]
+        cut_short = [menu for menu in menus.values() if menu.get("more_id") in message_ids]
+        for menu in cut_short:
+            del menu["more_id"]
+        if removed or cut_short:
             _save_state(self.state)
 
     async def _toggle_role(self, interaction: discord.Interaction, role_id: int) -> str:
@@ -1211,7 +1328,7 @@ class Roles(commands.Cog):
 
         Returns the private reply. Every role is re-validated at this moment.
         """
-        menu = self.state["menus"].get(str(interaction.message.id))
+        menu = self._find_menu(interaction.message.id)
         if interaction.message.flags.ephemeral:
             return "This is only a preview. Its buttons work in the posted menu."
         if menu is None:
@@ -1321,11 +1438,48 @@ class Roles(commands.Cog):
             return f"Couldn't react with {emote}: {e}."
         return None
 
+    async def _delete_message(
+        self, channel: discord.abc.Messageable, message_id: int | None
+    ) -> None:
+        if message_id is not None:
+            try:
+                await channel.get_partial_message(message_id).delete()
+            except discord.NotFound:
+                pass
+
+    async def _post_menu(self, channel: discord.TextChannel, menu: RoleMenu) -> None:
+        """Post and save a new button menu. Raises discord.HTTPException, leaving nothing behind."""
+        first, *rest = _menu_views(menu, channel.guild)
+        message = await channel.send(view=first, allowed_mentions=_NO_MENTIONS)
+        try:
+            for view in rest:
+                menu["more_id"] = (
+                    await channel.send(view=view, allowed_mentions=_NO_MENTIONS)
+                ).id
+        except discord.HTTPException:
+            await self._delete_message(channel, message.id)
+            raise
+        self._register_menu(message.id, menu)
+
+    async def _show_rest(
+        self, channel: discord.abc.Messageable, message_id: int | None, view: discord.ui.LayoutView
+    ) -> int:
+        """Show the roles that don't fit in the first message; returns that message's id."""
+        if message_id is not None:
+            try:
+                await channel.get_partial_message(message_id).edit(
+                    view=view, allowed_mentions=_NO_MENTIONS
+                )
+                return message_id
+            except discord.NotFound:
+                pass
+        return (await channel.send(view=view, allowed_mentions=_NO_MENTIONS)).id
+
     async def _push_menu(
         self, guild: discord.Guild, message_id: int, menu: RoleMenu
     ) -> str | None:
         """
-        Show `menu` in its posted message and save it.
+        Show `menu` in its posted messages and save it.
 
         Returns a problem for the admin on failure. Nothing is saved when
         Discord refuses the change, and a menu whose message is gone is forgotten.
@@ -1334,34 +1488,52 @@ class Roles(commands.Cog):
         if channel is None:
             self._forget_menus({message_id})
             return None
+        menu = {**menu}
         roles = _menu_roles(menu, guild)
+        more_id = menu.pop("more_id", None)
+        rest = []
         if menu.get("buttons"):
+            first, *rest = _menu_views(menu, guild)
             # Clears the embed too, for a menu that is switching from reactions.
-            content = {"embed": None, "view": _menu_view(menu, guild)}
+            content = {"embed": None, "view": first}
         else:
             content = {"embed": _menu_embed(menu, roles)}
         try:
+            # The second message goes first, so no role is missing if Discord refuses it.
+            for view in rest:
+                menu["more_id"] = await self._show_rest(channel, more_id, view)
             message = await channel.get_partial_message(message_id).edit(
                 **content, allowed_mentions=_NO_MENTIONS
             )
-        except discord.NotFound:
-            self._forget_menus({message_id})
-            return None
         except discord.HTTPException as e:
+            if isinstance(e, discord.NotFound):
+                await self._tidy_up(channel, menu.get("more_id") or more_id)
+                self._forget_menus({message_id})
+                return None
+            if menu.get("more_id") != more_id:
+                await self._tidy_up(channel, menu.get("more_id"))
             return f"{_refusal(e)} Nothing changed."
         self._register_menu(message_id, menu)
+        if more_id != menu.get("more_id"):
+            await self._tidy_up(channel, more_id)
         try:
             await _sync_reactions(message, menu, [] if menu.get("buttons") else roles)
         except discord.HTTPException as e:
             return f"Saved, but I couldn't update every reaction. {_refusal(e)}"
         return None
 
-    async def _redraw_buttons(
-        self, guild: discord.Guild, menus: list[tuple[int, RoleMenu]]
-    ) -> None:
+    async def _tidy_up(self, channel: discord.abc.Messageable, message_id: int | None) -> None:
+        """Delete a second message that isn't needed. Its buttons do nothing if this fails."""
+        try:
+            await self._delete_message(channel, message_id)
+        except discord.HTTPException:
+            logger.exception("Couldn't delete the leftover role menu message %s", message_id)
+
+    async def _redraw_buttons(self, guild: discord.Guild, message_ids: list[int]) -> None:
         """Update posted button menus after a role changed in the server settings."""
-        for message_id, menu in menus:
-            if menu.get("buttons"):
+        for message_id in message_ids:
+            menu = self.state["menus"].get(str(message_id))
+            if menu is not None and menu.get("buttons"):
                 problem = await self._push_menu(guild, message_id, menu)
                 if problem:
                     logger.warning("Couldn't redraw role menu %s: %s", message_id, problem)
