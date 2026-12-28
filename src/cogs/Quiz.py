@@ -1,33 +1,31 @@
 """
 Quiz cog — multiple-choice questions that members answer with one tap.
 
-Slash commands for admins and QUIZ_ADMIN_IDS (hidden from non-admins by default):
-  /quiz post    — paste a question and its answer, preview, then post it now
-                  or queue it for later
-  /quiz cancel  — drop a queued question before it goes live
-  /quiz reveal  — close a question and announce the right answer
-  /quiz results — list every active and finished question with everyone's
-                  score, or see who picked what on one of them (ephemeral)
-  /quiz clear   — take questions off the /quiz results list
-  /quiz endtime — set when questions close and reveal themselves
-  /quiz dmscores — once the quiz is over, DM every participant their own score
-                  with what they got right and wrong
+Slash command for admins and QUIZ_ADMIN_IDS (hidden from non-admins by default):
+  /quiz      — a private panel with everyone's scores and every scheduled, open
+               and finished question. Its buttons write a new question, set end
+               times, DM the scores and clear finished questions. Picking a
+               question shows who chose what, and can reveal or cancel it.
 
 Slash command for everyone:
-  /scorecard    — see your own score and picks (ephemeral)
+  /scorecard — see your own score and picks (ephemeral)
 
 Members don't need a command to answer: every posted question has one button
-per option (A, B, C, …) under the embed. A tap is confirmed privately, without
-saying whether it's right, and can be changed until the answer is revealed.
+per option. A tap is confirmed privately, without saying whether it's right,
+and can be changed until the answer is revealed.
+
+**Layout.** Questions, answers and the panel use Discord's Components V2, where
+the text and the buttons share one box. Such a message can't have an embed, and
+its text may total 4000 characters.
 
 **Privacy.** Nothing public says what anyone picked. Even a "2 of 2 got it
 right" count would give picks away in a small quiz, so the reveal has none.
 The score card never says whether a pick on an unrevealed question is right.
-`/quiz dmscores` leaves unrevealed questions out, and each DM holds only that
-member's own picks.
+The score DMs leave unrevealed questions out, and each holds only that member's
+own picks.
 
 **Persistent buttons.** Every question uses the same button ids, so one
-timeout-free `QuizView` registered in `cog_load` handles clicks on all of
+timeout-free `AnswerView` registered in `cog_load` handles clicks on all of
 them after a restart. The question is looked up by the message id.
 
 **Start and end times.** Times are typed in Pacific time. A question ends at
@@ -39,9 +37,8 @@ happens at startup.
 
 Deleting a posted question in Discord cancels it if it wasn't revealed yet.
 Answers are kept on disk either way, and revealed questions still count.
-Clearing only hides a question from the `/quiz results` list and its scores:
-an active one can still be answered and revealed (which lists it again), and
-score cards keep counting it.
+Clearing only hides a finished question from the panel and its scores: score
+cards and DMs keep counting it.
 
 State is persisted in `data/Quiz.json`:
   {"questions": {"<message_id>": Question},
@@ -53,6 +50,7 @@ import asyncio
 import logging
 import re
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import NamedTuple, TypedDict
 from zoneinfo import ZoneInfo
@@ -101,17 +99,20 @@ class Question(QuizDraft):
     revealed: bool
     # True once the posted message is gone.
     deleted: bool
-    # True once an admin took it off the /quiz results list.
+    # True once an admin took it off the /quiz panel.
     cleared: bool
     # Member id → picked letter. Keyed by str because JSON object keys are always strings.
     answers: dict[str, str]
 
 
-class Timing(NamedTuple):
-    """When a new question goes live (None: right away) and ends (None: when an admin says)."""
+class QuestionForm(NamedTuple):
+    """What an admin typed for a new question, kept so Edit can reopen it."""
 
-    starts_at: int | None
-    ends_at: int | None
+    channel: discord.TextChannel | None = None
+    question: str = ""
+    answer: str = ""
+    starts: str = ""
+    ends: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -121,31 +122,36 @@ class Timing(NamedTuple):
 DATA_FILE = "Quiz.json"
 
 EMBED_COLOUR = discord.Colour(0xFDA2F5)
+REVEALED_COLOUR = discord.Colour(0x3BA55C)
 
 LETTERS = "ABCDEFGHIJ"
 MIN_OPTIONS = 2
 
-# Together with the option formatting these stay within Discord's 4096
-# embed-description limit.
 MAX_QUESTION_LEN = 3000
 MAX_ANSWER_LEN = 2000
 MAX_EMBED_FIELD_LEN = 1024
 MAX_EMBED_DESCRIPTION_LEN = 4096
-# One list page and the scores share a message, whose embeds may total 6000 characters.
-MAX_RESULTS_PAGE_LEN = 1800
+# All text in one Components V2 message together.
+MAX_LAYOUT_LEN = 4000
+# A longer question is shown as normal text, because a page of heading is hard to read.
+MAX_HEADING_LEN = 200
+BUTTONS_PER_ROW = 5
+QUESTIONS_PER_PAGE = 10
+# The panel's scores and one question's results share their message with other text.
+MAX_SCORES_LEN = 1000
+MAX_RESULTS_LEN = 3400
+BAR_LEN = 5
+MAX_ERROR_LEN = 100
 MAX_SNIPPET_LEN = 60
 # Longer in the DMs, where members read back what each question and answer was.
 MAX_DM_SNIPPET_LEN = 250
-MAX_AUTOCOMPLETE_CHOICES = 25
 
-OPEN_FOOTER = "Tap a letter to answer. You can change it until the answer is revealed."
-REVEALED_FOOTER = "This question is closed."
 ANSWER_FOOTER = "Use /scorecard to privately see how you're doing."
 
 SCORECARD_COMMAND = "scorecard"
 
-# How long an unposted draft stays editable.
-DRAFT_TIMEOUT_SECONDS = 900
+# How long the panel and an unposted draft stay usable.
+PANEL_TIMEOUT_SECONDS = 900
 
 QUIZ_TIMEZONE = "America/Los_Angeles"
 CHECK_INTERVAL_SECONDS = 15
@@ -157,7 +163,7 @@ DM_PAUSE_SECONDS = 1
 # otherwise a date that just passed would silently become next year's.
 MAX_DAYS_INTO_NEXT_YEAR = 183
 TIME_HINT = 'Pacific time, like "12/26 12am" or "9:30pm"'
-# What the `starts` suggestion fills in.
+# What to type as the start time to queue a question behind the last one.
 AFTER_LAST = "after last"
 
 _NO_MENTIONS = discord.AllowedMentions.none()
@@ -175,7 +181,6 @@ _TIME_PATTERN = re.compile(
     r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<half>am|pm)?(?:\s*(?:pst|pdt|pt))?",
     re.IGNORECASE,
 )
-
 
 # ---------------------------------------------------------------------------
 # Generic helpers (no module-state dependencies)
@@ -250,9 +255,9 @@ def _parse_time(raw: str, after: int) -> int:
     return int(parsed.timestamp())
 
 
-def _parse_end(raw: str | None, starts_at: int) -> int | None:
-    """An end time after `starts_at`: midnight by default, or None for `off`."""
-    if raw is None:
+def _parse_end(raw: str, starts_at: int) -> int | None:
+    """An end time after `starts_at`: midnight if left empty, or None for `off`."""
+    if not raw.strip():
         return _next_midnight(starts_at)
     if raw.strip().lower() == "off":
         return None
@@ -328,39 +333,36 @@ def _question_title(question: QuizDraft) -> str:
     return f"Question {question['number']}" if question["number"] is not None else "Quiz question"
 
 
-def _question_embed(question: QuizDraft, revealed: bool = False) -> discord.Embed:
-    """The public embed: the question, then one lettered line per option."""
-    lines = [question["text"], ""]
-    for letter, option in zip(LETTERS, question["options"]):
-        mark = "✅ " if revealed and letter == question["correct"] else ""
-        lines.append(f"{mark}**{letter})** {option}")
-    if question["ends_at"] is not None and not revealed:
-        lines += ["", f"Closes <t:{question['ends_at']}:f> (<t:{question['ends_at']}:R>)"]
-    embed = discord.Embed(
-        title=_question_title(question), description="\n".join(lines), colour=EMBED_COLOUR
-    )
-    embed.set_footer(text=REVEALED_FOOTER if revealed else OPEN_FOOTER)
-    return embed
+def _heading(question: QuizDraft, status: str = "") -> str:
+    """The question's title and text, with the text as the headline if it's short enough."""
+    title = f"{_question_title(question)}{status}"
+    if "\n" in question["text"] or len(question["text"]) > MAX_HEADING_LEN:
+        return f"## {title}\n{question['text']}"
+    return f"-# {title}\n## {question['text']}"
 
 
-def _answer_text(question: QuizDraft) -> str:
-    """The right letter and option, plus the explanation unless it already repeats the option."""
+def _answer_text(question: QuizDraft, limit: int) -> str:
+    """The right letter and option, plus the explanation without the option repeated in it."""
     option = question["options"][LETTERS.index(question["correct"])]
     explanation = question["explanation"]
-    if explanation.casefold().startswith(option.casefold()):
-        body = explanation
+    rest = explanation[len(option):]
+    # Punctuation has to follow, so "2.3" isn't cut out of "2.3 times is right".
+    repeats = explanation.casefold().startswith(option.casefold())
+    if repeats and (not rest or re.match(r"[.:;,!?](\s|$)", rest)):
+        explanation = rest.lstrip(".:;,!? \n")
+    if "\n" in option or len(option) > MAX_HEADING_LEN:
+        text = f"✅ **{question['correct']})** {option}"
     else:
-        body = f"{option}\n\n{explanation}".strip()
-    return f"**{question['correct']})** {body}"[:MAX_EMBED_DESCRIPTION_LEN]
+        text = f"## ✅ {question['correct']}) {option}"
+    return f"{text}\n{explanation}".strip()[:limit]
 
 
 def _count_correct(question: Question) -> int:
     return sum(letter == question["correct"] for letter in question["answers"].values())
 
-
 def _is_listed(record: Question) -> bool:
-    """True if /quiz results shows this question: not cleared, and not cancelled by deletion."""
-    return not record["cleared"] and (record["revealed"] or not record["deleted"])
+    """True if /quiz shows this question: not cleared, and not cancelled by deletion."""
+    return not record["cleared"] if record["revealed"] else not record["deleted"]
 
 
 def _snippet(text: str, limit: int = MAX_SNIPPET_LEN) -> str:
@@ -391,29 +393,51 @@ def _personal_result(record: Question, user_id: str) -> str:
     question = _snippet(record["text"], MAX_DM_SNIPPET_LEN)
     return "\n".join([f"{mark} **{_question_title(record)}:** {question}", *lines, ""])
 
-
-def _scheduled_line(scheduled: ScheduledQuestion) -> str:
-    """One /quiz results line for a queued question."""
-    ends = f"<t:{scheduled['ends_at']}:f>" if scheduled["ends_at"] is not None else "no end time"
-    return (
-        f"- {_question_title(scheduled)}: {_snippet(scheduled['text'])} "
-        f"(<#{scheduled['channel_id']}>, <t:{scheduled['starts_at']}:f> to {ends})"
-    )
-
-
-def _results_line(message_id: str, record: Question) -> str:
-    """One /quiz results line: a link, the start of the question, and the answer counts."""
-    title = _question_title(record)
-    if not record["deleted"]:
-        url = (
-            f"https://discord.com/channels/{record['guild_id']}/{record['channel_id']}/{message_id}"
+def _question_line(question_id: str, question: Question | ScheduledQuestion) -> str:
+    """One question on the panel, with a link if it's posted and where it stands."""
+    title = _question_title(question)
+    if "answers" not in question:
+        status = f"<#{question['channel_id']}>, starts <t:{question['starts_at']}:f>"
+    elif question["revealed"]:
+        total = len(question["answers"])
+        status = f"{_count_correct(question)} of {total} right" if total else "nobody answered"
+    else:
+        total = len(question["answers"])
+        status = "1 answer" if total == 1 else f"{total} answers"
+        if question["ends_at"] is not None:
+            status += f", closes <t:{question['ends_at']}:R>"
+    if "answers" in question and not question["deleted"]:
+        title = (
+            f"[{title}](https://discord.com/channels/{question['guild_id']}/"
+            f"{question['channel_id']}/{question_id})"
         )
-        title = f"[{title}]({url})"
+    return f"{title}: {_snippet(question['text'])}\n-# {status}"
+
+
+def _results_text(record: Question) -> str:
+    """How many got one question right, and who picked each option."""
     total = len(record["answers"])
-    counts = f"{_count_correct(record)} of {total} right" if total else "no answers yet"
-    if record["ends_at"] is not None and not record["revealed"]:
-        counts += f", ends <t:{record['ends_at']}:f>"
-    return f"- {title}: {_snippet(record['text'])} ({counts})"
+    status = "results" if record["revealed"] else "open"
+    lines = [f"-# {_question_title(record)}, {status}"]
+    if total:
+        lines.append(f"## {_count_correct(record)} of {total} got it right")
+    else:
+        lines.append("## Nobody has answered yet")
+    lines.append(_snippet(record["text"], MAX_DM_SNIPPET_LEN))
+    # What's left per option after its bar, letter and text.
+    limit = MAX_RESULTS_LEN // len(record["options"]) - MAX_SNIPPET_LEN - 30
+    for letter, option in zip(LETTERS, record["options"]):
+        members = [
+            f"<@{user_id}>" for user_id, pick in record["answers"].items() if pick == letter
+        ]
+        filled = round(BAR_LEN * len(members) / total) if total else 0
+        mark = " ✅" if letter == record["correct"] else ""
+        lines += [
+            "",
+            f"{'▰' * filled}{'▱' * (BAR_LEN - filled)} **{letter})** {_snippet(option)}{mark}",
+            _join_within(members, " ", limit) or "-# Nobody",
+        ]
+    return "\n".join(lines)
 
 
 def _split_pages(lines: list[str], limit: int) -> list[str]:
@@ -455,9 +479,8 @@ def _load_state() -> dict:
 def _save_state(state: dict) -> None:
     save_json(DATA_FILE, state)
 
-
 # ---------------------------------------------------------------------------
-# Views and modals
+# Public messages
 # ---------------------------------------------------------------------------
 
 async def _report_component_error(interaction: discord.Interaction, error: Exception) -> None:
@@ -472,14 +495,13 @@ async def _report_component_error(interaction: discord.Interaction, error: Excep
     except discord.HTTPException:
         logger.exception("Could not report a quiz error to the user")
 
+class AnswerView(discord.ui.View):
+    """Handles taps on every posted question, also ones posted before a restart."""
 
-class QuizView(discord.ui.View):
-    """The public answer buttons. Never times out, so old questions keep working."""
-
-    def __init__(self, cog: "Quiz", option_count: int, disabled: bool = False):
+    def __init__(self, cog: "Quiz"):
         super().__init__(timeout=None)
-        for letter in LETTERS[:option_count]:
-            self.add_item(AnswerButton(cog, letter, disabled))
+        for letter in LETTERS:
+            self.add_item(AnswerButton(cog, letter))
 
     async def on_error(
         self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
@@ -488,12 +510,18 @@ class QuizView(discord.ui.View):
 
 
 class AnswerButton(discord.ui.Button):
-    """One letter under a question."""
+    """The letter button for one option of a question."""
 
-    def __init__(self, cog: "Quiz", letter: str, disabled: bool):
+    def __init__(
+        self,
+        cog: "Quiz",
+        letter: str,
+        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+        disabled: bool = False,
+    ):
         super().__init__(
             label=letter,
-            style=discord.ButtonStyle.primary,
+            style=style,
             custom_id=f"quiz:answer:{letter}",
             disabled=disabled,
         )
@@ -507,141 +535,42 @@ class AnswerButton(discord.ui.Button):
         )
 
 
-class QuestionModal(discord.ui.Modal, title="New quiz question"):
-    """Two paste boxes: the question with its options, and the answer."""
-
-    def __init__(
-        self,
-        cog: "Quiz",
-        channel: discord.TextChannel,
-        timing: Timing,
-        raw_question: str | None = None,
-        raw_answer: str | None = None,
-    ):
-        super().__init__(timeout=DRAFT_TIMEOUT_SECONDS)
-        self.cog = cog
-        self.channel = channel
-        self.timing = timing
-        self.question_input = discord.ui.TextInput(
-            style=discord.TextStyle.paragraph,
-            default=raw_question,
-            placeholder="7. What happens?\nA) First option\nB) Second option\nC) Third option",
-            max_length=MAX_QUESTION_LEN,
-        )
-        self.answer_input = discord.ui.TextInput(
-            style=discord.TextStyle.paragraph,
-            default=raw_answer,
-            placeholder="7. C) Third option. This is why…",
-            max_length=MAX_ANSWER_LEN,
-        )
-        self.add_item(discord.ui.Label(
-            text="Question and options",
-            description="One option per line, starting with A), B), C)…",
-            component=self.question_input,
-        ))
-        self.add_item(discord.ui.Label(
-            text="Answer",
-            description="The right letter, then an explanation if you want. Hidden until reveal.",
-            component=self.answer_input,
-        ))
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        raw = (self.question_input.value, self.answer_input.value)
-        try:
-            draft = _parse_draft(*raw)
-            draft["ends_at"] = self.timing.ends_at
-        except ValueError as e:
-            draft = None
-            message = {"content": f"{e} Nothing was posted.", "embeds": []}
-        else:
-            answer = discord.Embed(
-                title="Answer (only you see this)",
-                description=_answer_text(draft),
-                colour=EMBED_COLOUR,
-            )
-            starts_at = self.timing.starts_at
-            goes_live = f"<t:{starts_at}:F>" if starts_at else "as soon as you click **Post**"
-            message = {
-                "content": f"Preview for {self.channel.mention}. It goes live {goes_live}.",
-                "embeds": [_question_embed(draft), answer],
-            }
-        view = DraftView(self.cog, self.channel, self.timing, raw, draft)
-        # Editing reopens the pop-up from the preview, which is then updated in place.
-        if interaction.message is not None:
-            await interaction.response.edit_message(view=view, **message)
-        else:
-            await interaction.response.send_message(view=view, ephemeral=True, **message)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        await _report_component_error(interaction, error)
+def _question_box(
+    cog: "Quiz", question: QuizDraft, revealed: bool = False, disabled: bool = False
+) -> discord.ui.Container:
+    """A question with its answer buttons, marking the right one once it's revealed."""
+    lines = [_heading(question, ", closed" if revealed else ""), ""]
+    buttons = []
+    for letter, option in zip(LETTERS, question["options"]):
+        is_marked = revealed and letter == question["correct"]
+        lines.append(f"{'✅ ' if is_marked else ''}**{letter})** {option}")
+        style = discord.ButtonStyle.success if is_marked else discord.ButtonStyle.secondary
+        buttons.append(AnswerButton(cog, letter, style, disabled=revealed or disabled))
+    if revealed:
+        footer = f"The answer is {question['correct']}."
+    elif question["ends_at"] is not None:
+        footer = f"Closes <t:{question['ends_at']}:R>. You can change your answer until then."
+    else:
+        footer = "You can change your answer until it's revealed."
+    return discord.ui.Container(
+        discord.ui.TextDisplay("\n".join(lines)),
+        discord.ui.Separator(),
+        *(
+            discord.ui.ActionRow(*buttons[start:start + BUTTONS_PER_ROW])
+            for start in range(0, len(buttons), BUTTONS_PER_ROW)
+        ),
+        discord.ui.Separator(),
+        discord.ui.TextDisplay(f"-# {footer}"),
+        accent_colour=REVEALED_COLOUR if revealed else EMBED_COLOUR,
+    )
 
 
-class DraftView(discord.ui.View):
-    """Post/Edit buttons under the admin's private preview; Post is hidden for a bad draft."""
+class QuestionView(discord.ui.LayoutView):
+    """A posted question."""
 
-    def __init__(
-        self,
-        cog: "Quiz",
-        channel: discord.TextChannel,
-        timing: Timing,
-        raw: tuple[str, str],
-        draft: QuizDraft | None,
-    ):
-        super().__init__(timeout=DRAFT_TIMEOUT_SECONDS)
-        self.cog = cog
-        self.channel = channel
-        self.timing = timing
-        self.raw = raw
-        self.draft = draft
-        if timing.starts_at is not None:
-            self.post.label = "Schedule"
-        if draft is None:
-            self.remove_item(self.post)
-
-    @discord.ui.button(label="Post", style=discord.ButtonStyle.success)
-    async def post(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        # Stop first so a double click can't post the question twice.
-        if self.is_finished():
-            await interaction.response.defer()
-            return
-        self.stop()
-        await interaction.response.defer()
-        starts_at = self.timing.starts_at
-        if starts_at is not None and starts_at > _now():
-            self.cog._schedule_question(interaction.id, self.channel, starts_at, self.draft)
-            await interaction.edit_original_response(
-                content=(
-                    f"Scheduled for {self.channel.mention} at <t:{starts_at}:F>. {self._closing()}"
-                    "\nTo drop it before then, use `/quiz cancel`."
-                ),
-                embeds=[],
-                view=None,
-            )
-            return
-        try:
-            message = await self.cog._post_question(self.channel, self.draft)
-        except discord.HTTPException as e:
-            await interaction.edit_original_response(
-                content=f"Failed to post in {self.channel.mention}: {e}.",
-                view=DraftView(self.cog, self.channel, self.timing, self.raw, self.draft),
-            )
-            return
-        await interaction.edit_original_response(
-            content=f"Posted: {message.jump_url}\n{self._closing()}",
-            embeds=[],
-            view=None,
-        )
-
-    @discord.ui.button(label="Edit", style=discord.ButtonStyle.secondary)
-    async def edit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.send_modal(
-            QuestionModal(self.cog, self.channel, self.timing, *self.raw)
-        )
-
-    def _closing(self) -> str:
-        if self.draft["ends_at"] is None:
-            return "Use `/quiz reveal` when you want to close it and show the answer."
-        return f"It closes and shows the answer at <t:{self.draft['ends_at']}:F>."
+    def __init__(self, cog: "Quiz", question: QuizDraft, revealed: bool = False):
+        super().__init__(timeout=None)
+        self.add_item(_question_box(cog, question, revealed))
 
     async def on_error(
         self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
@@ -649,11 +578,469 @@ class DraftView(discord.ui.View):
         await _report_component_error(interaction, error)
 
 
-class SendScoresView(discord.ui.View):
-    """The confirmation under /quiz dmscores, because sent DMs can't be called back."""
+class RevealView(discord.ui.LayoutView):
+    """The public reply that announces a question's answer."""
+
+    def __init__(self, question: QuizDraft):
+        super().__init__(timeout=None)
+        title = f"-# {_question_title(question)}, answer"
+        limit = MAX_LAYOUT_LEN - len(title) - len(ANSWER_FOOTER) - 10
+        self.add_item(discord.ui.Container(
+            discord.ui.TextDisplay(f"{title}\n{_answer_text(question, limit)}"),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(f"-# {ANSWER_FOOTER}"),
+            accent_colour=REVEALED_COLOUR,
+        ))
+
+
+# ---------------------------------------------------------------------------
+# Admin panel (/quiz)
+# ---------------------------------------------------------------------------
+
+class PanelButton(discord.ui.Button):
+    """A button that runs `action` when it's clicked."""
+
+    def __init__(
+        self,
+        label: str,
+        action: Callable[[discord.Interaction], Awaitable[None]],
+        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+        disabled: bool = False,
+    ):
+        super().__init__(label=label, style=style, disabled=disabled)
+        self.action = action
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.action(interaction)
+
+
+class QuestionSelect(discord.ui.Select):
+    """The dropdown that opens one of the questions on this page of the panel."""
+
+    def __init__(self, questions: list[tuple[str, Question | ScheduledQuestion]]):
+        super().__init__(
+            placeholder="Pick a question to see answers or change it",
+            options=[
+                discord.SelectOption(
+                    label=f"{_question_title(question)}: {_snippet(question['text'])}"[:100],
+                    value=question_id,
+                )
+                for question_id, question in questions
+            ],
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.view._show(interaction, selected=self.values[0])
+
+
+class PanelView(discord.ui.LayoutView):
+    """What every screen of the private panel shares: moving around, access and errors."""
 
     def __init__(self, cog: "Quiz"):
-        super().__init__(timeout=DRAFT_TIMEOUT_SECONDS)
+        super().__init__(timeout=PANEL_TIMEOUT_SECONDS)
+        self.cog = cog
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Refuse someone who lost access while their panel was open."""
+        if _can_manage(interaction):
+            return True
+        await interaction.response.send_message(
+            "You can't manage the quiz anymore.", ephemeral=True
+        )
+        return False
+
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+    ) -> None:
+        await _report_component_error(interaction, error)
+
+    async def _show(
+        self,
+        interaction: discord.Interaction,
+        page: int = 0,
+        selected: str | None = None,
+        notice: str | None = None,
+    ) -> None:
+        """Replace this screen with one question, or with the overview."""
+        question = self.cog._find_question(interaction.guild_id, selected)
+        if question is None:
+            view = OverviewView(self.cog, interaction.guild_id, page, notice)
+        else:
+            view = ManageQuestionView(self.cog, selected, question, notice)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(view=view, allowed_mentions=_NO_MENTIONS)
+        else:
+            await interaction.response.edit_message(view=view, allowed_mentions=_NO_MENTIONS)
+
+    async def _back(self, interaction: discord.Interaction) -> None:
+        await self._show(interaction)
+
+
+class OverviewView(PanelView):
+    """The first screen: scores, one page of questions, and the actions for all of them."""
+
+    def __init__(self, cog: "Quiz", guild_id: int, page: int = 0, notice: str | None = None):
+        super().__init__(cog)
+        groups = cog._question_groups(guild_id)
+        entries = [
+            (name, question_id, question)
+            for name, questions in groups.items() for question_id, question in questions
+        ]
+        last_page = max(len(entries) - 1, 0) // QUESTIONS_PER_PAGE
+        self.page = min(page, last_page)
+        start = self.page * QUESTIONS_PER_PAGE
+        shown = entries[start:start + QUESTIONS_PER_PAGE]
+        lines = []
+        group = None
+        for name, question_id, question in shown:
+            if name != group:
+                lines += [""] if lines else []
+                lines.append(f"**{name} ({len(groups[name])})**")
+                group = name
+            lines.append(_question_line(question_id, question))
+        if notice:
+            self.add_item(discord.ui.TextDisplay(notice))
+        self.add_item(discord.ui.Container(
+            discord.ui.TextDisplay(f"## Quiz scores\n{cog._scores_text(guild_id)}"),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay("\n".join(lines) or "No questions yet."),
+            accent_colour=EMBED_COLOUR,
+        ))
+        if shown:
+            self.add_item(discord.ui.ActionRow(QuestionSelect([entry[1:] for entry in shown])))
+        if last_page:
+            self.add_item(discord.ui.ActionRow(
+                PanelButton("Previous page", self._previous_page, disabled=self.page == 0),
+                PanelButton("Next page", self._next_page, disabled=self.page == last_page),
+            ))
+        self.add_item(discord.ui.ActionRow(
+            PanelButton("New question", self._new_question, discord.ButtonStyle.success),
+            PanelButton("Set end times", self._set_end_times, disabled=not groups["Open"]),
+            PanelButton(
+                "DM scores", self._dm_scores, disabled=not cog._participants(guild_id)
+            ),
+            PanelButton("Clear finished", self._clear, disabled=not groups["Finished"]),
+        ))
+
+    async def _previous_page(self, interaction: discord.Interaction) -> None:
+        await self._show(interaction, self.page - 1)
+
+    async def _next_page(self, interaction: discord.Interaction) -> None:
+        await self._show(interaction, self.page + 1)
+
+    async def _new_question(self, interaction: discord.Interaction) -> None:
+        form = QuestionForm(channel=self.cog._usual_channel(interaction))
+        await interaction.response.send_modal(QuestionModal(self, form))
+
+    async def _set_end_times(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(EndTimeModal(self))
+
+    async def _clear(self, interaction: discord.Interaction) -> None:
+        """Hide the finished questions from the panel without deleting anything."""
+        finished = self.cog._question_groups(interaction.guild_id)["Finished"]
+        for _, record in finished:
+            record["cleared"] = True
+        _save_state(self.cog.state)
+        count = "1 finished question" if len(finished) == 1 else (
+            f"{len(finished)} finished questions"
+        )
+        await self._show(
+            interaction, notice=f"Cleared {count}. Answers and score cards are kept."
+        )
+
+    async def _dm_scores(self, interaction: discord.Interaction) -> None:
+        """Say who would get a DM about what, and send them once confirmed."""
+        revealed = self.cog._revealed_questions(interaction.guild_id)
+        participants = self.cog._participants(interaction.guild_id)
+        questions = "1 finished question" if len(revealed) == 1 else (
+            f"{len(revealed)} finished questions"
+        )
+        notice = (
+            f"This sends a DM to {_member_count(len(participants))} with their score on "
+            f"{questions}, and which ones they got right and wrong. It can't be undone."
+        )
+        groups = self.cog._question_groups(interaction.guild_id)
+        unfinished = len(groups["Scheduled"]) + len(groups["Open"])
+        if unfinished:
+            notice += (
+                f"\n⚠️ The quiz isn't over: {unfinished} open or scheduled question(s) "
+                "won't be included."
+            )
+        await interaction.response.send_message(
+            notice, view=SendScoresView(self.cog), ephemeral=True
+        )
+
+
+class ManageQuestionView(PanelView):
+    """One question: its answers or its preview, and what can be done with it."""
+
+    def __init__(
+        self,
+        cog: "Quiz",
+        question_id: str,
+        question: Question | ScheduledQuestion,
+        notice: str | None = None,
+    ):
+        super().__init__(cog)
+        self.question_id = question_id
+        if notice:
+            self.add_item(discord.ui.TextDisplay(notice))
+        buttons = [PanelButton("Back", self._back)]
+        if "answers" not in question:
+            self.add_item(discord.ui.TextDisplay(_question_line(question_id, question)))
+            _add_preview(self, cog, question)
+            buttons.append(
+                PanelButton("Cancel question", self._cancel, discord.ButtonStyle.danger)
+            )
+        else:
+            self.add_item(discord.ui.Container(
+                discord.ui.TextDisplay(_results_text(question)), accent_colour=EMBED_COLOUR
+            ))
+            if not question["revealed"]:
+                buttons += [
+                    PanelButton("Change end time", self._change_end_time),
+                    PanelButton("Reveal now", self._reveal, discord.ButtonStyle.success),
+                ]
+        self.add_item(discord.ui.ActionRow(*buttons))
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        """Drop a queued question before it goes live."""
+        question = self.cog.state["scheduled"].pop(self.question_id, None)
+        if question is None:
+            await self._show(interaction, notice="That question isn't scheduled anymore.")
+            return
+        _save_state(self.cog.state)
+        await self._show(
+            interaction, notice=f"Cancelled {_question_title(question)}. It won't be posted."
+        )
+
+    async def _change_end_time(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(EndTimeModal(self, self.question_id))
+
+    async def _reveal(self, interaction: discord.Interaction) -> None:
+        """Close the question and reply to it with the answer."""
+        await interaction.response.defer()
+        record = self.cog.state["questions"][self.question_id]
+        if record["revealed"]:
+            notice = "That answer was already revealed."
+        else:
+            try:
+                reply = await self.cog._reveal(int(self.question_id), record)
+                notice = f"Revealed: {reply.jump_url}"
+            except discord.NotFound:
+                await self._show(
+                    interaction,
+                    notice="That question's message or channel was deleted, so it's cancelled.",
+                )
+                return
+            except discord.HTTPException as e:
+                notice = (
+                    f"Couldn't reveal the answer: {str(e)[:MAX_ERROR_LEN]}. "
+                    "Click **Reveal now** to retry."
+                )
+        await self._show(interaction, selected=self.question_id, notice=notice)
+
+
+class EndTimeModal(discord.ui.Modal, title="When should it close?"):
+    """One box for the end time of `question_id`, or of every open question."""
+
+    def __init__(self, panel: PanelView, question_id: str | None = None):
+        super().__init__(timeout=PANEL_TIMEOUT_SECONDS)
+        self.panel = panel
+        self.question_id = question_id
+        self.time_input = discord.ui.TextInput(max_length=50)
+        self.add_item(discord.ui.Label(
+            text="End time" if question_id else "End time for every open question",
+            description=f'{TIME_HINT}. "off" to close by hand.',
+            component=self.time_input,
+        ))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            ends_at = _parse_end(self.time_input.value, _now())
+        except ValueError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
+            return
+        await interaction.response.defer()
+        notice = await self.panel.cog._set_end_time(
+            interaction.guild_id, ends_at, self.question_id
+        )
+        await self.panel._show(interaction, selected=self.question_id, notice=notice)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await _report_component_error(interaction, error)
+
+
+class QuestionModal(discord.ui.Modal, title="New quiz question"):
+    """The form for a new question. Submitting it shows a preview in the panel."""
+
+    def __init__(self, panel: PanelView, form: QuestionForm):
+        super().__init__(timeout=PANEL_TIMEOUT_SECONDS)
+        self.panel = panel
+        self.channel_input = discord.ui.ChannelSelect(
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+            default_values=[form.channel] if form.channel else [],
+            required=True,
+        )
+        self.question_input = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            default=form.question,
+            placeholder="7. What happens?\nA) First option\nB) Second option\nC) Third option",
+            max_length=MAX_QUESTION_LEN,
+        )
+        self.answer_input = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            default=form.answer,
+            placeholder="7. C) Third option. This is why…",
+            max_length=MAX_ANSWER_LEN,
+        )
+        self.starts_input = discord.ui.TextInput(
+            default=form.starts, placeholder="Now", max_length=50, required=False
+        )
+        self.ends_input = discord.ui.TextInput(
+            default=form.ends, placeholder="Next 12am", max_length=50, required=False
+        )
+        for text, description, component in (
+            ("Channel", None, self.channel_input),
+            (
+                "Question and options",
+                "One option per line, starting with A), B), C)…",
+                self.question_input,
+            ),
+            (
+                "Answer",
+                "The right letter, then an explanation if you want. Hidden until reveal.",
+                self.answer_input,
+            ),
+            (
+                "Starts",
+                f'Empty for now, "{AFTER_LAST}" to follow the last question, or a Pacific time.',
+                self.starts_input,
+            ),
+            (
+                "Ends",
+                'Empty for the next 12am, "off" to close by hand, or a Pacific time.',
+                self.ends_input,
+            ),
+        ):
+            self.add_item(discord.ui.Label(
+                text=text, description=description, component=component
+            ))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        cog = self.panel.cog
+        form = QuestionForm(
+            self.channel_input.values[0].resolve(),
+            self.question_input.value,
+            self.answer_input.value,
+            self.starts_input.value,
+            self.ends_input.value,
+        )
+        try:
+            _check_channel(form.channel)
+            draft = _parse_draft(form.question, form.answer)
+            starts_at = cog._parse_start(form.starts, interaction.guild_id)
+            draft["ends_at"] = _parse_end(form.ends, starts_at or _now())
+        except ValueError as e:
+            view = DraftView(cog, form, notice=f"{e} Nothing was posted.")
+        else:
+            view = DraftView(cog, form, draft, starts_at)
+        await interaction.response.edit_message(view=view, allowed_mentions=_NO_MENTIONS)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await _report_component_error(interaction, error)
+
+
+def _check_channel(channel: discord.TextChannel | None) -> None:
+    """Raise ValueError with a message for the admin if the bot can't run a quiz there."""
+    if channel is None:
+        raise ValueError("I can't see that channel.")
+    bot_perms = channel.permissions_for(channel.guild.me)
+    needed = {
+        "View Channel": bot_perms.view_channel,
+        "Send Messages": bot_perms.send_messages,
+        "Read Message History": bot_perms.read_message_history,
+    }
+    missing = [f"**{name}**" for name, granted in needed.items() if not granted]
+    if missing:
+        raise ValueError(f"I need {', '.join(missing)} in {channel.mention} to run a quiz there.")
+
+
+def _add_preview(view: discord.ui.LayoutView, cog: "Quiz", question: QuizDraft) -> None:
+    """Add a question that isn't posted yet to `view`, with the answer below it."""
+    view.add_item(_question_box(cog, question, disabled=True))
+    title = "-# Answer, hidden until the reveal"
+    limit = MAX_LAYOUT_LEN - view.content_length() - len(title) - 1
+    view.add_item(discord.ui.Container(
+        discord.ui.TextDisplay(f"{title}\n{_answer_text(question, limit)}"),
+        accent_colour=REVEALED_COLOUR,
+    ))
+
+
+class DraftView(PanelView):
+    """The preview of a new question. Post is left out while something is wrong with it."""
+
+    def __init__(
+        self,
+        cog: "Quiz",
+        form: QuestionForm,
+        draft: QuizDraft | None = None,
+        starts_at: int | None = None,
+        notice: str | None = None,
+    ):
+        super().__init__(cog)
+        self.form = form
+        self.draft = draft
+        self.starts_at = starts_at
+        buttons = [PanelButton("Edit", self._edit), PanelButton("Discard", self._discard)]
+        if draft is not None:
+            label = "Post" if starts_at is None else "Schedule"
+            goes_live = "right away" if starts_at is None else f"<t:{starts_at}:F>"
+            notice = notice or f"Preview for {form.channel.mention}. It goes live {goes_live}."
+            buttons.insert(0, PanelButton(label, self._post, discord.ButtonStyle.success))
+        self.add_item(discord.ui.TextDisplay(notice))
+        if draft is not None:
+            _add_preview(self, cog, draft)
+        self.add_item(discord.ui.ActionRow(*buttons))
+
+    async def _post(self, interaction: discord.Interaction) -> None:
+        # Stop first so a double click can't post the question twice.
+        if self.is_finished():
+            await interaction.response.defer()
+            return
+        self.stop()
+        await interaction.response.defer()
+        if self.starts_at is not None and self.starts_at > _now():
+            self.cog._schedule_question(
+                interaction.id, self.form.channel, self.starts_at, self.draft
+            )
+            await self._show(
+                interaction,
+                notice=f"Scheduled for {self.form.channel.mention} at <t:{self.starts_at}:F>.",
+            )
+            return
+        try:
+            message = await self.cog._post_question(self.form.channel, self.draft)
+        except discord.HTTPException as e:
+            notice = f"Couldn't post in {self.form.channel.mention}: {str(e)[:MAX_ERROR_LEN]}"
+            await interaction.edit_original_response(
+                view=DraftView(self.cog, self.form, self.draft, self.starts_at, notice)
+            )
+            return
+        await self._show(interaction, notice=f"Posted: {message.jump_url}")
+
+    async def _edit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(QuestionModal(self, self.form))
+
+    async def _discard(self, interaction: discord.Interaction) -> None:
+        await self._show(interaction, notice="Discarded the draft.")
+
+
+class SendScoresView(discord.ui.View):
+    """The confirmation under **DM scores**, because sent DMs can't be called back."""
+
+    def __init__(self, cog: "Quiz"):
+        super().__init__(timeout=PANEL_TIMEOUT_SECONDS)
         self.cog = cog
 
     @discord.ui.button(label="Send DMs", style=discord.ButtonStyle.success)
@@ -683,7 +1070,6 @@ class SendScoresView(discord.ui.View):
     ) -> None:
         await _report_component_error(interaction, error)
 
-
 # ---------------------------------------------------------------------------
 # Cog
 # ---------------------------------------------------------------------------
@@ -699,7 +1085,7 @@ class Quiz(commands.Cog):
         self.retry_at: dict[str, int] = {}
 
     async def cog_load(self) -> None:
-        self.client.add_view(QuizView(self, len(LETTERS)))
+        self.client.add_view(AnswerView(self))
         self._run_due.start()
 
     async def cog_unload(self) -> None:
@@ -711,7 +1097,7 @@ class Quiz(commands.Cog):
 
         Server owners can override default_permissions in Server Settings →
         Integrations; this is the server-side enforcement. It does not apply
-        to autocomplete, which checks separately, or to the answer buttons.
+        to buttons: the panel checks separately, and anyone may answer.
         """
         if interaction.command.qualified_name == SCORECARD_COMMAND:
             return True
@@ -722,308 +1108,18 @@ class Quiz(commands.Cog):
             ephemeral=True,
         )
         return False
-
     # -----------------------------------------------------------------------
-    # Admin commands (/quiz)
+    # Admin command (/quiz)
     # -----------------------------------------------------------------------
 
-    quiz_group = app_commands.Group(
-        name="quiz",
-        description="Post quiz questions and reveal their answers.",
-        default_permissions=discord.Permissions(administrator=True),
-        guild_only=True,
-    )
-
-    @quiz_group.command(name="post", description="Write a quiz question and post it.")
-    @app_commands.describe(
-        channel="Channel to post the question in",
-        starts=f"When it appears (default: now). {TIME_HINT}",
-        ends=f'When it closes (default: next 12am), or "off". {TIME_HINT}',
-    )
-    async def quiz_post(
-        self,
-        interaction: discord.Interaction,
-        channel: discord.TextChannel,
-        starts: str | None = None,
-        ends: str | None = None,
-    ) -> None:
-        """Check channel access, then open the pop-up for the question and answer."""
-        bot_perms = channel.permissions_for(interaction.guild.me)
-        needed = {
-            "View Channel": bot_perms.view_channel,
-            "Send Messages": bot_perms.send_messages,
-            "Embed Links": bot_perms.embed_links,
-            "Read Message History": bot_perms.read_message_history,
-        }
-        missing = [name for name, granted in needed.items() if not granted]
-        if missing:
-            await interaction.response.send_message(
-                f"I need {', '.join(f'**{name}**' for name in missing)} in "
-                f"{channel.mention} to run a quiz there.",
-                ephemeral=True,
-            )
-            return
-        try:
-            starts_at = self._parse_start(starts, interaction.guild_id)
-            ends_at = _parse_end(ends, starts_at or _now())
-        except ValueError as e:
-            await interaction.response.send_message(str(e), ephemeral=True)
-            return
-        await interaction.response.send_modal(
-            QuestionModal(self, channel, Timing(starts_at, ends_at))
-        )
-
-    @quiz_group.command(name="cancel", description="Drop a scheduled question before it's posted.")
-    @app_commands.describe(question="The scheduled question to drop")
-    async def quiz_cancel(self, interaction: discord.Interaction, question: str) -> None:
-        """Remove a queued question, showing its text so it can be reused."""
-        scheduled = self.state["scheduled"].get(question)
-        if scheduled is None or scheduled["guild_id"] != interaction.guild_id:
-            await interaction.response.send_message(
-                "No scheduled question found. Pick one from the suggestions. "
-                "To drop one that's already posted, delete its message.",
-                ephemeral=True,
-            )
-            return
-        del self.state["scheduled"][question]
-        _save_state(self.state)
-        answer = discord.Embed(
-            title="Answer", description=_answer_text(scheduled), colour=EMBED_COLOUR
-        )
+    @app_commands.command(name="quiz", description="Post quiz questions and see the results.")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def quiz(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message(
-            "Cancelled. This question won't be posted:",
-            embeds=[_question_embed(scheduled), answer],
-            ephemeral=True,
-        )
-
-    @quiz_group.command(name="reveal", description="Close a question and show the answer.")
-    @app_commands.describe(question="The question to reveal")
-    async def quiz_reveal(self, interaction: discord.Interaction, question: str) -> None:
-        """Mark the posted question as closed and reply to it with the answer."""
-        record = self._find_question(interaction.guild_id, question)
-        if record is None:
-            await self._send_not_found(interaction)
-            return
-        if record["revealed"]:
-            await interaction.response.send_message(
-                "That answer was already revealed.", ephemeral=True
-            )
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        if record["revealed"]:
-            await interaction.followup.send("That answer was already revealed.", ephemeral=True)
-            return
-        try:
-            reply = await self._reveal(int(question), record)
-        except discord.NotFound:
-            await interaction.followup.send(
-                "That question's message or channel was deleted, so it's cancelled.",
-                ephemeral=True,
-            )
-            return
-        except discord.HTTPException as e:
-            await interaction.followup.send(
-                f"Couldn't reveal the answer: {e}. Run the command again to retry.",
-                ephemeral=True,
-            )
-            return
-        await interaction.followup.send(f"Revealed: {reply.jump_url}", ephemeral=True)
-
-    @quiz_group.command(name="endtime", description="Set when questions close and show the answer.")
-    @app_commands.describe(
-        time=f'{TIME_HINT}, or "off" to remove it',
-        question="Leave empty to set it for every active question",
-    )
-    async def quiz_endtime(
-        self, interaction: discord.Interaction, time: str, question: str | None = None
-    ) -> None:
-        """Set or remove the end time of one or all active questions, and show it on them."""
-        try:
-            ends_at = _parse_end(time, _now())
-        except ValueError as e:
-            await interaction.response.send_message(str(e), ephemeral=True)
-            return
-        active = {
-            message_id: record for message_id, record in self.state["questions"].items()
-            if record["guild_id"] == interaction.guild_id
-            and _is_open(record)
-            and not record["deleted"]
-            and question in (None, message_id)
-        }
-        if not active:
-            await interaction.response.send_message(
-                "There's no active question to set that for.", ephemeral=True
-            )
-            return
-        # Saved before the slower message edits, so the end time holds even if those fail.
-        for record in active.values():
-            record["ends_at"] = ends_at
-        _save_state(self.state)
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        failed = 0
-        for message_id, record in active.items():
-            if record["revealed"]:
-                continue
-            try:
-                await self._refresh_post(int(message_id), record)
-            except discord.HTTPException:
-                failed += 1
-                logger.exception("Could not show the new end time on question %s", message_id)
-        remaining = sum(not record["deleted"] for record in active.values())
-        count = "1 active question" if remaining == 1 else f"{remaining} active questions"
-        if ends_at is None:
-            notice = f"Removed the end time from {count}. Close them with `/quiz reveal`."
-        else:
-            notice = (
-                f"{count} will close and show the answer at <t:{ends_at}:F> (<t:{ends_at}:R>)."
-            )
-        if failed:
-            notice += f"\nI couldn't update the text of {failed} posted message(s)."
-        await interaction.followup.send(notice, ephemeral=True)
-
-    @quiz_group.command(name="results", description="List all questions, or see who answered what.")
-    @app_commands.describe(question="Leave empty to list every active and finished question")
-    async def quiz_results(
-        self, interaction: discord.Interaction, question: str | None = None
-    ) -> None:
-        if question is not None:
-            record = self._find_question(interaction.guild_id, question)
-            if record is None:
-                await self._send_not_found(interaction)
-                return
-            await interaction.response.send_message(
-                embed=self._results_embed(record), ephemeral=True, allowed_mentions=_NO_MENTIONS
-            )
-            return
-        first_page, *more_pages = self._overview_embeds(interaction.guild_id)
-        await interaction.response.send_message(
-            embeds=[self._scores_embed(interaction.guild_id), first_page],
+            view=OverviewView(self, interaction.guild_id),
             ephemeral=True,
             allowed_mentions=_NO_MENTIONS,
-        )
-        for page in more_pages:
-            await interaction.followup.send(
-                embed=page, ephemeral=True, allowed_mentions=_NO_MENTIONS
-            )
-
-    @quiz_group.command(name="clear", description="Clear the /quiz results list.")
-    @app_commands.describe(question="Leave empty to clear every question from the list")
-    async def quiz_clear(
-        self, interaction: discord.Interaction, question: str | None = None
-    ) -> None:
-        """Hide one or all listed questions from /quiz results without deleting anything."""
-        if question is None:
-            records = [record for _, record in self._listed_questions(interaction.guild_id)]
-        else:
-            record = self._find_question(interaction.guild_id, question)
-            if record is None:
-                await self._send_not_found(interaction)
-                return
-            records = [record] if _is_listed(record) else []
-        if not records:
-            await interaction.response.send_message(
-                "There's nothing to clear from `/quiz results`.", ephemeral=True
-            )
-            return
-        for record in records:
-            record["cleared"] = True
-        _save_state(self.state)
-        count = "1 question" if len(records) == 1 else f"{len(records)} questions"
-        notice = f"Cleared {count} from `/quiz results`. Answers and score cards are kept."
-        if any(not record["revealed"] for record in records):
-            notice += (
-                " Active questions can still be answered, and come back to the list "
-                "when you reveal them."
-            )
-        await interaction.response.send_message(notice, ephemeral=True)
-
-    @quiz_group.command(name="dmscores", description="DM every participant their score.")
-    async def quiz_dmscores(self, interaction: discord.Interaction) -> None:
-        """Say who would get a DM about what, and send them once confirmed."""
-        revealed = self._revealed_questions(interaction.guild_id)
-        participants = {user_id for record in revealed for user_id in record["answers"]}
-        if not participants:
-            await interaction.response.send_message(
-                "Nobody has answered a finished question yet, so there's nothing to send.",
-                ephemeral=True,
-            )
-            return
-        questions = "1 finished question" if len(revealed) == 1 else (
-            f"{len(revealed)} finished questions"
-        )
-        notice = (
-            f"This sends a DM to {_member_count(len(participants))} with their score on "
-            f"{questions}, and which ones they got right and wrong. It can't be undone."
-        )
-        unfinished = sum(
-            question["guild_id"] == interaction.guild_id
-            for question in [
-                *self.state["scheduled"].values(),
-                *(
-                    record for record in self.state["questions"].values()
-                    if not record["revealed"] and not record["deleted"]
-                ),
-            ]
-        )
-        if unfinished:
-            notice += (
-                f"\n⚠️ The quiz isn't over: {unfinished} active or scheduled question(s) "
-                "won't be included."
-            )
-        await interaction.response.send_message(notice, view=SendScoresView(self), ephemeral=True)
-
-    @quiz_reveal.autocomplete("question")
-    async def _reveal_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return self._question_choices(interaction, current, include_revealed=False)
-
-    @quiz_post.autocomplete("starts")
-    async def _starts_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        """Offer to queue the question right behind the last one."""
-        last_end = self._last_end(interaction.guild_id)
-        if not _can_manage(interaction) or last_end is None:
-            return []
-        when = datetime.fromtimestamp(last_end, ZoneInfo(QUIZ_TIMEZONE))
-        label = f"After the last question ends ({when:%m/%d %I:%M %p} Pacific)"
-        return [app_commands.Choice(name=label, value=AFTER_LAST)]
-
-    @quiz_cancel.autocomplete("question")
-    async def _cancel_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        if not _can_manage(interaction):
-            return []
-        choices = []
-        for schedule_id, scheduled in self.state["scheduled"].items():
-            label = " ".join(f"{_question_title(scheduled)}: {scheduled['text']}".split())
-            if (
-                scheduled["guild_id"] == interaction.guild_id
-                and current.lower() in label.lower()
-            ):
-                choices.append(app_commands.Choice(name=label[:100], value=schedule_id))
-        return choices[:MAX_AUTOCOMPLETE_CHOICES]
-
-    @quiz_endtime.autocomplete("question")
-    async def _endtime_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return self._question_choices(interaction, current, include_revealed=False)
-
-    @quiz_results.autocomplete("question")
-    async def _results_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return self._question_choices(interaction, current, include_revealed=True)
-
-    @quiz_clear.autocomplete("question")
-    async def _clear_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return self._question_choices(
-            interaction, current, include_revealed=True, listed_only=True
         )
 
     # -----------------------------------------------------------------------
@@ -1096,40 +1192,80 @@ class Quiz(commands.Cog):
     # -----------------------------------------------------------------------
     # Private helpers
     # -----------------------------------------------------------------------
-
-    def _find_question(self, guild_id: int, message_id: str) -> Question | None:
-        """The question picked via autocomplete, unless it belongs to another server."""
-        record = self.state["questions"].get(message_id)
-        return record if record is not None and record["guild_id"] == guild_id else None
-
-    async def _send_not_found(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message(
-            "No question found. Pick one from the suggestions.", ephemeral=True
+    def _find_question(
+        self, guild_id: int, question_id: str | None
+    ) -> Question | ScheduledQuestion | None:
+        """A posted or queued question, unless it belongs to another server."""
+        question = (
+            self.state["questions"].get(question_id) or self.state["scheduled"].get(question_id)
         )
+        return question if question is not None and question["guild_id"] == guild_id else None
 
-    def _question_choices(
-        self,
-        interaction: discord.Interaction,
-        current: str,
-        include_revealed: bool,
-        listed_only: bool = False,
-    ) -> list[app_commands.Choice[str]]:
-        """Autocomplete suggestions, newest question first."""
-        # Autocomplete bypasses interaction_check, so gate it here too.
-        if not _can_manage(interaction):
-            return []
-        choices = []
-        for message_id, record in reversed(self.state["questions"].items()):
-            if record["guild_id"] != interaction.guild_id:
+    def _question_groups(
+        self, guild_id: int
+    ) -> dict[str, list[tuple[str, Question | ScheduledQuestion]]]:
+        """The questions `/quiz` shows, by status, in the order an admin needs them."""
+        listed = [
+            (message_id, record) for message_id, record in self.state["questions"].items()
+            if record["guild_id"] == guild_id and _is_listed(record)
+        ]
+        scheduled = [
+            (schedule_id, question) for schedule_id, question in self.state["scheduled"].items()
+            if question["guild_id"] == guild_id
+        ]
+        return {
+            "Open": [entry for entry in listed if not entry[1]["revealed"]],
+            "Scheduled": sorted(scheduled, key=lambda entry: entry[1]["starts_at"]),
+            "Finished": [entry for entry in reversed(listed) if entry[1]["revealed"]],
+        }
+
+    def _usual_channel(self, interaction: discord.Interaction) -> discord.TextChannel | None:
+        """Where the newest question was posted, or else the channel `/quiz` was used in."""
+        for record in reversed(self.state["questions"].values()):
+            if record["guild_id"] == interaction.guild_id:
+                channel = interaction.guild.get_channel(record["channel_id"])
+                if channel is not None:
+                    return channel
+        is_text = isinstance(interaction.channel, discord.TextChannel)
+        return interaction.channel if is_text else None
+
+    async def _set_end_time(
+        self, guild_id: int, ends_at: int | None, question_id: str | None
+    ) -> str:
+        """
+        Set or remove the end time of one or all open questions, and show it on them.
+
+        Returns a message for the admin.
+        """
+        records = {
+            message_id: record
+            for message_id, record in self._question_groups(guild_id)["Open"]
+            if _is_open(record) and question_id in (None, message_id)
+        }
+        if not records:
+            return "There's no open question to set that for."
+        # Saved before the slower message edits, so the end time holds even if those fail.
+        for record in records.values():
+            record["ends_at"] = ends_at
+        _save_state(self.state)
+        failed = 0
+        for message_id, record in records.items():
+            if record["revealed"]:
                 continue
-            if not include_revealed and (record["revealed"] or record["deleted"]):
-                continue
-            if listed_only and not _is_listed(record):
-                continue
-            label = " ".join(f"{_question_title(record)}: {record['text']}".split())
-            if current.lower() in label.lower():
-                choices.append(app_commands.Choice(name=label[:100], value=message_id))
-        return choices[:MAX_AUTOCOMPLETE_CHOICES]
+            try:
+                await self._refresh_post(int(message_id), record)
+            except discord.HTTPException:
+                failed += 1
+                logger.exception("Could not show the new end time on question %s", message_id)
+        remaining = sum(not record["deleted"] for record in records.values())
+        count = "1 open question" if remaining == 1 else f"{remaining} open questions"
+        if ends_at is None:
+            notice = f"Removed the end time from {count}. Close them with **Reveal now**."
+        else:
+            notice = f"{count} will close and show the answer <t:{ends_at}:R> (<t:{ends_at}:F>)."
+        if failed:
+            notice += f"\nI couldn't update the text of {failed} posted message(s)."
+        return notice
 
     def _last_end(self, guild_id: int) -> int | None:
         """When the server's last active or scheduled question ends, if any has an end time."""
@@ -1143,9 +1279,9 @@ class Quiz(commands.Cog):
         ]
         return max(ends, default=None)
 
-    def _parse_start(self, raw: str | None, guild_id: int) -> int | None:
+    def _parse_start(self, raw: str, guild_id: int) -> int | None:
         """A typed start time, the end of the last question, or None for right away."""
-        if raw is None or raw.strip().lower() == "now":
+        if raw.strip().lower() in ("", "now"):
             return None
         if raw.strip().lower() != AFTER_LAST:
             return _parse_time(raw, _now())
@@ -1189,7 +1325,7 @@ class Quiz(commands.Cog):
         if draft["ends_at"] is not None and draft["ends_at"] <= _now():
             draft["ends_at"] = _next_midnight(_now())
         message = await channel.send(
-            embed=_question_embed(draft), view=QuizView(self, len(draft["options"]))
+            view=QuestionView(self, draft), allowed_mentions=_NO_MENTIONS
         )
         self.state["questions"][str(message.id)] = {
             **draft,
@@ -1226,7 +1362,7 @@ class Quiz(commands.Cog):
                 else:
                     record["answers"][str(user_id)] = previous
                 raise
-        return f"Your answer is **{letter}**. Tap another letter to change it."
+        return f"Your answer is {_option_snippet(record, letter)}. Tap another to change it."
 
     async def _question_message(
         self, message_id: int, record: Question
@@ -1237,15 +1373,24 @@ class Quiz(commands.Cog):
             channel = await self.client.fetch_channel(record["channel_id"])
         return channel.get_partial_message(message_id)
 
+    async def _redraw(self, message: discord.PartialMessage, record: Question) -> None:
+        """Show a posted question as it is now. Raises discord.HTTPException."""
+        # Questions posted before the Components V2 layout have an embed, which has to go.
+        await message.edit(
+            embed=None,
+            view=QuestionView(self, record, revealed=record["revealed"]),
+            allowed_mentions=_NO_MENTIONS,
+        )
+
     async def _refresh_post(self, message_id: int, record: Question) -> None:
         """
-        Redraw an open question's embed, or cancel it if its message is gone.
+        Redraw an open question, or cancel it if its message is gone.
 
         Raises discord.HTTPException for other failures.
         """
         try:
             message = await self._question_message(message_id, record)
-            await message.edit(embed=_question_embed(record))
+            await self._redraw(message, record)
         except discord.NotFound:
             self._mark_deleted({message_id})
 
@@ -1277,94 +1422,23 @@ class Quiz(commands.Cog):
         Safe to repeat if the reply fails. Raises discord.HTTPException.
         """
         message = await self._question_message(message_id, record)
-        await message.edit(
-            embed=_question_embed(record, revealed=True),
-            view=QuizView(self, len(record["options"]), disabled=True),
+        await self._redraw(message, record)
+        return await message.reply(
+            view=RevealView(record), mention_author=False, allowed_mentions=_NO_MENTIONS
         )
-        embed = discord.Embed(
-            title=f"{_question_title(record)}: answer",
-            description=_answer_text(record),
-            colour=EMBED_COLOUR,
-        )
-        embed.set_footer(text=ANSWER_FOOTER)
-        return await message.reply(embed=embed, mention_author=False)
 
-    def _results_embed(self, record: Question) -> discord.Embed:
-        """Who picked each option of one question."""
-        embed = discord.Embed(
-            title=f"{_question_title(record)}: results",
-            description=(
-                f"{_count_correct(record)} of {len(record['answers'])} got it right."
-                if record["answers"]
-                else "Nobody has answered yet."
-            ),
-            colour=EMBED_COLOUR,
-        )
-        for letter in LETTERS[:len(record["options"])]:
-            members = [
-                f"<@{user_id}>" for user_id, pick in record["answers"].items() if pick == letter
-            ]
-            mark = " ✅" if letter == record["correct"] else ""
-            embed.add_field(
-                name=f"{letter}{mark} ({len(members)})",
-                value=_join_within(members, ", ", MAX_EMBED_FIELD_LEN) or "Nobody",
-                inline=False,
-            )
-        return embed
-
-    def _listed_questions(self, guild_id: int) -> list[tuple[str, Question]]:
-        """The server's questions that /quiz results shows, oldest first."""
-        return [
-            (message_id, record) for message_id, record in self.state["questions"].items()
-            if record["guild_id"] == guild_id and _is_listed(record)
-        ]
-
-    def _overview_embeds(self, guild_id: int) -> list[discord.Embed]:
-        """Queued, active and finished questions, split over as many embeds as needed."""
-        scheduled = [
-            _scheduled_line(question)
-            for question in sorted(
-                self.state["scheduled"].values(), key=lambda question: question["starts_at"]
-            )
-            if question["guild_id"] == guild_id
-        ]
-        active: list[str] = []
-        finished: list[str] = []
-        for message_id, record in self._listed_questions(guild_id):
-            (finished if record["revealed"] else active).append(_results_line(message_id, record))
-        lines = [
-            f"**Active ({len(active)})**",
-            *(active or ["None"]),
-            f"**Finished ({len(finished)})**",
-            *(finished or ["None"]),
-        ]
-        if scheduled:
-            lines = [f"**Scheduled ({len(scheduled)})**", *scheduled, *lines]
-        return [
-            discord.Embed(title="Quiz questions", description=page, colour=EMBED_COLOUR)
-            for page in _split_pages(lines, MAX_RESULTS_PAGE_LEN)
-        ]
-
-    def _scores_embed(self, guild_id: int) -> discord.Embed:
+    def _scores_text(self, guild_id: int) -> str:
         """Everyone's number of right answers across the listed finished questions."""
-        revealed = [
-            record for _, record in self._listed_questions(guild_id) if record["revealed"]
-        ]
+        finished = self._question_groups(guild_id)["Finished"]
         scores: Counter[str] = Counter()
-        for record in revealed:
+        for _, record in finished:
             for user_id, pick in record["answers"].items():
                 scores[user_id] += pick == record["correct"]
         lines = [
-            f"<@{user_id}>: {score} of {len(revealed)}" for user_id, score in scores.most_common()
+            f"**{score} of {len(finished)}** <@{user_id}>"
+            for user_id, score in scores.most_common()
         ]
-        return discord.Embed(
-            title="Quiz scores",
-            description=(
-                _join_within(lines, "\n", MAX_EMBED_DESCRIPTION_LEN)
-                or "No answers on finished questions yet."
-            ),
-            colour=EMBED_COLOUR,
-        )
+        return _join_within(lines, "\n", MAX_SCORES_LEN) or "No finished questions yet."
 
     def _scorecard_embed(self, guild_id: int, user_id: int) -> discord.Embed:
         """
@@ -1412,14 +1486,17 @@ class Quiz(commands.Cog):
             record for record in self.state["questions"].values()
             if record["guild_id"] == guild_id and record["revealed"]
         ]
+    def _participants(self, guild_id: int) -> list[str]:
+        """Everyone who answered a finished question, in the order they first did."""
+        return list(dict.fromkeys(
+            user_id
+            for record in self._revealed_questions(guild_id) for user_id in record["answers"]
+        ))
 
     async def _send_scores(self, guild: discord.Guild) -> tuple[int, list[str]]:
         """DM all participants their results. Returns how many got it and who didn't."""
         revealed = self._revealed_questions(guild.id)
-        # A dict instead of a set keeps the order in which members joined the quiz.
-        participants = dict.fromkeys(
-            user_id for record in revealed for user_id in record["answers"]
-        )
+        participants = self._participants(guild.id)
         failed: list[str] = []
         for user_id in participants:
             try:
