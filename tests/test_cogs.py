@@ -30,13 +30,13 @@ def fake_interaction() -> SimpleNamespace:
     """A click in the quiz panel that remembers what was sent back."""
     done = mock.Mock(return_value=False)
 
-    async def defer() -> None:
+    async def defer(**_: object) -> None:
         done.return_value = True
 
     return SimpleNamespace(
         id=5, guild_id=9, guild=SimpleNamespace(id=9, name="Server"),
         response=SimpleNamespace(
-            send_message=mock.AsyncMock(), edit_message=mock.AsyncMock(),
+            send_message=mock.AsyncMock(), edit_message=mock.AsyncMock(side_effect=defer),
             send_modal=mock.AsyncMock(), defer=defer, is_done=done,
         ),
         edit_original_response=mock.AsyncMock(),
@@ -424,11 +424,140 @@ class QuizPermissionTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
                         self.assertIs(await panel.interaction_check(interaction), allowed)
 
 
-class RoleMenuEmoteTest(unittest.IsolatedAsyncioTestCase):
+class FakeMessage:
+    """A posted role menu that remembers its edits and reactions."""
+
+    def __init__(self, id: int):
+        self.id, self.shown, self.reactions, self.deleted = id, {}, [], False
+
+    async def edit(self, **shown: object) -> "FakeMessage":
+        self.shown = shown
+        return self
+
+    async def add_reaction(self, emoji: str) -> None:
+        self.reactions.append(SimpleNamespace(emoji=emoji, me=True))
+
+    async def clear_reaction(self, emoji: str) -> None:
+        self.reactions = [reaction for reaction in self.reactions if reaction.emoji != emoji]
+
+    async def delete(self) -> None:
+        self.deleted = True
+
+
+def role_id(number: int) -> int:
+    return 800000000000000000 + number
+
+
+class RolesTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
+    """Roles 1 to 20 can be given out, 30 is above the bot, and 31 can ban members."""
+
     def setUp(self):
-        self.guild = SimpleNamespace(
-            emojis=[SimpleNamespace(id=HERE, name="here", is_usable=lambda: True)]
+        super().setUp()
+        self.message = FakeMessage(5)
+        self.message.guild = self.guild = mock.Mock(spec=discord.Guild)
+        self.guild.id, self.guild.owner_id = 9, 1
+        self.guild.emojis = [mock.MagicMock(id=HERE, is_usable=lambda: True)]
+        self.guild.emojis[0].name = "here"
+        self.guild.emojis[0].__str__ = lambda _: f"<:here:{HERE}>"
+        numbers = [*range(1, 21), 25, 30, 31]
+        self.made = {
+            role_id(number): discord.Role(guild=self.guild, state=None, data={
+                "id": role_id(number), "name": f"role{number}", "position": number,
+                "permissions": discord.Permissions(ban_members=number == 31).value,
+            })
+            for number in numbers
+        }
+        self.guild.get_role = self.made.get
+        self.guild.me.top_role = self.made[role_id(25)]
+        self.guild.me.guild_permissions = discord.Permissions(manage_roles=True)
+        self.guild.default_role = None
+        self.made[role_id(31)].position = 2
+        self.channel = mock.Mock(id=3, mention="<#3>", guild=self.guild)
+        self.channel.name = "roles"
+        self.channel.permissions_for.return_value = discord.Permissions.all()
+        self.channel.get_partial_message.return_value = self.message
+        self.channel.send = mock.AsyncMock(return_value=self.message)
+        self.guild.get_channel.return_value = self.channel
+        self.guild.get_channel_or_thread.return_value = self.channel
+        self.client = SimpleNamespace(
+            user=SimpleNamespace(id=2), get_guild=lambda _: self.guild
         )
+
+    def cog(self, menus: dict | None = None) -> Roles.Roles:
+        if menus is not None:
+            _storage.save_json(Roles.DATA_FILE, {"auto_roles": {}, "menus": menus})
+        return Roles.Roles(self.client)
+
+    def menu(self, *numbers: int, **changes: object) -> dict:
+        """A menu record as it was saved before the buttons, unless `buttons=True`."""
+        return {
+            "guild_id": 9, "channel_id": 3, "title": "Colours", "description": None,
+            "role_ids": [role_id(number) for number in numbers],
+            "role_emojis": {
+                str(role_id(number)): chr(0x1F1E6 + number) for number in numbers
+            },
+        } | changes
+
+    def click(self, admin: bool = True) -> SimpleNamespace:
+        interaction = fake_interaction()
+        interaction.guild = self.guild
+        interaction.permissions = discord.Permissions(administrator=admin)
+        interaction.user = mock.Mock(id=1, top_role=self.made[role_id(30)], roles=[])
+        interaction.user.add_roles = mock.AsyncMock()
+        interaction.user.remove_roles = mock.AsyncMock()
+        return interaction
+
+    def assert_fits_discord(self, view: discord.ui.LayoutView) -> None:
+        self.assertLessEqual(view.content_length(), Quiz.MAX_LAYOUT_LEN)
+        self.assertLessEqual(view.total_children_count, 40)
+        self.assertTrue(view.to_components())
+
+    def shown(self, interaction: SimpleNamespace) -> discord.ui.LayoutView:
+        """The screen `interaction` ended on, after checking that Discord accepts it."""
+        calls = (
+            interaction.edit_original_response.call_args
+            or interaction.response.edit_message.call_args
+        )
+        self.assert_fits_discord(calls.kwargs["view"])
+        return calls.kwargs["view"]
+
+    async def press(self, view: discord.ui.LayoutView, label: str) -> SimpleNamespace:
+        interaction = self.click()
+        self.assertTrue(await view.interaction_check(interaction))
+        await buttons(view)[label].callback(interaction)
+        return interaction
+
+    async def submit(self, modal: discord.ui.Modal, **values: object) -> SimpleNamespace:
+        """Fill in some of a pop-up's fields as Discord would, and submit it."""
+        self.assertLessEqual(len(modal.children), 5)
+        self.assertTrue(modal.to_components())
+        for name, value in values.items():
+            field = getattr(modal, name)
+            if isinstance(field, discord.ui.TextInput):
+                field._value = value
+            else:
+                field._values = value
+        interaction = self.click()
+        self.assertTrue(await modal.interaction_check(interaction))
+        await modal.on_submit(interaction)
+        return interaction
+
+    async def tap(
+        self, cog: Roles.Roles, number: int, has: bool = False, ephemeral: bool = False,
+        message_id: int = 5,
+    ) -> tuple[str, SimpleNamespace]:
+        """A member taps a role's button; returns the private reply and the member."""
+        interaction = self.click(admin=False)
+        interaction.user.roles = [self.made[role_id(number)]] if has else []
+        interaction.type = discord.InteractionType.component
+        interaction.data = {"custom_id": f"role:{role_id(number)}"}
+        interaction.message = SimpleNamespace(
+            id=message_id, flags=SimpleNamespace(ephemeral=ephemeral)
+        )
+        interaction.response.defer = mock.AsyncMock()
+        await cog.on_interaction(interaction)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        return interaction.edit_original_response.call_args.kwargs["content"], interaction.user
 
     def test_deleted_emote_is_not_shown(self):
         for emoji, expected in {
@@ -437,25 +566,360 @@ class RoleMenuEmoteTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(emoji):
                 self.assertEqual(Roles._can_show(emoji, self.guild), expected)
 
-    async def test_editor_opens_with_a_deleted_emote(self):
-        roles = {
-            i: discord.Role(guild=self.guild, state=None, data={"id": i, "name": f"role{i}"})
-            for i in (1, 2)
+    async def test_a_new_menu_is_previewed_then_posted_once(self):
+        cog = self.cog()
+        opened = await self.press(Roles.OverviewView(cog, self.guild), "New Menu")
+        modal = opened.response.send_modal.call_args.args[0]
+        picked = [self.made[role_id(number)] for number in (1, 2, 30, 31)]
+        channel = SimpleNamespace(id=3, resolve=lambda: self.channel)
+        preview = self.shown(await self.submit(
+            modal, title_input="Colours", intro_input="Hi :here: @everyone",
+            roles_input=picked, channel_input=[channel],
+        ))
+        self.assertIn("Preview for <#3>. Nobody else sees it yet.", texts(preview))
+        self.assertIn("**Skipped:**", texts(preview))
+        self.assertIn(f"Hi <:here:{HERE}>", texts(preview))
+        self.assertEqual(list(buttons(preview))[:2], ["role2", "role1"])
+        self.assertNotIn("role30", buttons(preview))
+        self.assertNotIn("role31", buttons(preview))
+        self.channel.send.assert_not_awaited()
+        self.assertEqual(cog.state["menus"], {})
+
+        posted = await self.press(preview, "Post")
+        await buttons(preview)["Post"].callback(self.click())
+        self.channel.send.assert_awaited_once()
+        sent = self.channel.send.call_args.kwargs
+        self.assertFalse(sent["allowed_mentions"].everyone)
+        self.assertEqual([*buttons(sent["view"])], ["role2", "role1"])
+        self.assertIn("Posted in <#3>.", texts(self.shown(posted)))
+        # Another start of the bot still knows the menu.
+        self.assertTrue(self.cog().state["menus"]["5"]["buttons"])
+
+    async def test_a_draft_with_a_problem_is_kept_and_not_posted(self):
+        cog = self.cog()
+        self.channel.permissions_for.return_value = discord.Permissions.none()
+        draft = Roles.MenuEditorView(cog, self.guild, self.menu(1, buttons=True))
+        after = self.shown(await self.press(draft, "Post"))
+        self.assertIn("You don't have permission to send messages", texts(after))
+        self.assertIn("Post", buttons(after))
+        self.channel.send.assert_not_awaited()
+        await self.press(after, "Discard")
+        self.assertEqual(cog.state["menus"], {})
+
+    async def test_a_tap_gives_the_role_and_the_next_one_drops_it(self):
+        cog = self.cog({"5": self.menu(1, 2, buttons=True)})
+        reply, member = await self.tap(cog, 1)
+        self.assertEqual(reply, f"You now have <@&{role_id(1)}>. Tap it again to drop it.")
+        member.add_roles.assert_awaited_once()
+        reply, member = await self.tap(cog, 1, has=True)
+        self.assertIn("You dropped", reply)
+        member.remove_roles.assert_awaited_once()
+
+    async def test_a_tap_never_gives_a_role_it_should_not(self):
+        cases = {
+            "isn't in this menu": (self.menu(1, buttons=True), 2, False),
+            "can't give that role": (self.menu(1, 30, buttons=True), 30, False),
+            "I can't give that role right now": (self.menu(31, buttons=True), 31, False),
+            "only a preview": (self.menu(1, buttons=True), 1, True),
         }
-        self.guild.id, self.guild.get_role = 9, roles.get
-        menu = {
-            "guild_id": 9, "channel_id": 1, "role_ids": [1, 2], "title": "t", "intro": None,
-            "role_emojis": {"1": "<:gone:700000000000000012>", "2": f"<:here:{HERE}>"},
-        }
-        view = Roles.RoleMenuEditorView(
-            SimpleNamespace(state={"menus": {"5": menu}}), SimpleNamespace(), 5, self.guild
+        for expected, (menu, number, ephemeral) in cases.items():
+            with self.subTest(expected):
+                reply, member = await self.tap(self.cog({"5": menu}), number, ephemeral=ephemeral)
+                self.assertIn(expected, reply)
+                member.add_roles.assert_not_awaited()
+        reply, member = await self.tap(self.cog({}), 1)
+        self.assertIn("isn't in use anymore", reply)
+        member.add_roles.assert_not_awaited()
+
+    async def test_a_tap_that_fails_says_so(self):
+        cog = self.cog({"5": self.menu(1, buttons=True)})
+        error = discord.Forbidden(SimpleNamespace(status=403, reason=""), "no")
+        interaction = self.click()
+        interaction.guild_id = 9
+        interaction.message = SimpleNamespace(id=5, flags=SimpleNamespace(ephemeral=False))
+        interaction.user.add_roles.side_effect = error
+        with self.assertLogs("cogs.Roles", "ERROR"):
+            reply = await cog._toggle_role(interaction, role_id(1))
+        self.assertIn("couldn't change that role", reply)
+
+    async def test_an_old_menu_stays_on_reactions_until_it_is_switched(self):
+        cog = self.cog({"5": self.menu(1, 2)})
+        for number in (1, 2):
+            await self.message.add_reaction(chr(0x1F1E6 + number))
+        member = self.click().user
+        member.bot = False
+        payload = SimpleNamespace(
+            guild_id=9, user_id=1, message_id=5, member=member,
+            emoji=discord.PartialEmoji.from_str(chr(0x1F1E6 + 1)),
         )
-        emotes = {
-            option.label: option.emoji and option.emoji.id
-            for item in view.children for option in getattr(item, "options", [])
-        }
-        self.assertIsNone(emotes["role1"])
-        self.assertEqual(emotes["role2"], HERE)
+        await cog.on_raw_reaction_add(payload)
+        member.add_roles.assert_awaited_once()
+
+        editor = Roles.MenuEditorView(cog, self.guild, cog.state["menus"]["5"], 5)
+        self.assertIn(Roles.REACTION_FOOTER, texts(editor))
+        asked = self.shown(await self.press(editor, "Switch To Buttons"))
+        self.assertEqual(self.message.shown, {})
+        kept = self.shown(await self.press(asked, "Keep Reactions"))
+        self.assertIn("Switch To Buttons", buttons(kept))
+
+        done = self.shown(await self.press(asked, "Switch To Buttons"))
+        self.assertIn("uses buttons now", texts(done))
+        self.assertNotIn("Switch To Buttons", buttons(done))
+        self.assertIsNone(self.message.shown["embed"])
+        self.assertEqual([*buttons(self.message.shown["view"])], ["role1", "role2"])
+        self.assertEqual(self.message.reactions, [])
+        await self.cog().on_raw_reaction_add(payload)
+        member.add_roles.assert_awaited_once()
+
+    async def test_roles_that_do_not_fit_go_in_a_second_message(self):
+        more = FakeMessage(6)
+        self.channel.get_partial_message.side_effect = {5: self.message, 6: more}.get
+        self.channel.send = mock.AsyncMock(return_value=more)
+        cog = self.cog({"5": self.menu(*range(1, 21))})
+        editor = Roles.MenuEditorView(cog, self.guild, cog.state["menus"]["5"], 5)
+        asked = self.shown(await self.press(editor, "Switch To Buttons"))
+        self.assertIn("go in a second message", texts(asked))
+        await self.press(asked, "Switch To Buttons")
+        rest = self.channel.send.call_args.kwargs["view"]
+        for view in (self.message.shown["view"], rest):
+            self.assert_fits_discord(view)
+        self.assertEqual(
+            [*buttons(self.message.shown["view"]), *buttons(rest)],
+            [f"role{number}" for number in range(1, 21)],
+        )
+        # Both messages answer, also after a restart.
+        cog = self.cog()
+        self.assertEqual(cog._find_menu(6), cog.state["menus"]["5"])
+        reply, member = await self.tap(cog, 20, message_id=6)
+        self.assertIn("You now have", reply)
+
+        # Later changes edit the second message, and post it again if it was deleted.
+        menu = cog.state["menus"]["5"]
+        self.assertIsNone(await cog._push_menu(self.guild, 5, menu))
+        self.assertEqual([*buttons(more.shown["view"])], ["role19", "role20"])
+        self.channel.send.assert_awaited_once()
+        await cog.on_raw_message_delete(SimpleNamespace(message_id=6))
+        self.assertNotIn("more_id", self.cog().state["menus"]["5"])
+        self.assertIsNone(await cog._push_menu(self.guild, 5, cog.state["menus"]["5"]))
+        self.assertEqual(self.channel.send.await_count, 2)
+
+        # With fewer roles it isn't needed anymore.
+        fewer = dict(cog.state["menus"]["5"], role_ids=menu["role_ids"][:18])
+        self.assertIsNone(await cog._push_menu(self.guild, 5, fewer))
+        self.assertTrue(more.deleted)
+        self.assertNotIn("more_id", cog.state["menus"]["5"])
+
+    async def test_a_refused_change_leaves_no_second_message_behind(self):
+        more = FakeMessage(6)
+        self.channel.get_partial_message.side_effect = {5: self.message, 6: more}.get
+        self.channel.send = mock.AsyncMock(return_value=more)
+        refused = discord.HTTPException(SimpleNamespace(status=400, reason=""), "no")
+        cog = self.cog({"5": self.menu(*range(1, 21))})
+        before = dict(cog.state["menus"]["5"])
+        self.message.edit = mock.AsyncMock(side_effect=refused)
+        problem = await cog._push_menu(self.guild, 5, Roles._as_buttons(before))
+        self.assertIn("Nothing changed", problem)
+        self.assertTrue(more.deleted)
+        self.assertEqual(cog.state["menus"]["5"], before)
+
+        # The same when a new menu can't be posted whole.
+        self.channel.send.side_effect = [self.message, refused]
+        with self.assertRaises(discord.HTTPException):
+            await self.cog({})._post_menu(self.channel, self.menu(*range(1, 21), buttons=True))
+        self.assertTrue(self.message.deleted)
+
+    async def test_switch_all_reports_what_it_could_not_switch(self):
+        gone = FakeMessage(7)
+        missing = discord.NotFound(SimpleNamespace(status=404, reason=""), "gone")
+        gone.edit = mock.AsyncMock(side_effect=missing)
+        messages = {5: self.message, 7: gone, 8: FakeMessage(8)}
+        self.channel.get_partial_message.side_effect = messages.get
+        self.channel.permissions_for.return_value = discord.Permissions(
+            discord.Permissions.all().value & ~discord.Permissions(manage_messages=True).value
+        )
+        cog = self.cog({
+            "5": self.menu(1, 2), "7": self.menu(3, title="Lost"),
+            "8": self.menu(4, title="Long", description="d" * 3900),
+            "9": self.menu(5, buttons=True),
+        })
+        asked = self.shown(await self.press(
+            Roles.OverviewView(cog, self.guild), "Switch All To Buttons"
+        ))
+        self.assertIn("Switch 3 menus to buttons?", texts(asked))
+        self.assertIn("I don't have **Manage Messages** in <#3>", texts(asked))
+        self.assertEqual(self.message.shown, {})
+        self.assertIn("Switch All To Buttons", buttons(self.shown(
+            await self.press(asked, "Keep Reactions")
+        )))
+
+        interaction = self.click()
+        await buttons(asked)["Switch All To Buttons"].callback(interaction)
+        done = texts(interaction.edit_original_response.call_args.kwargs["view"])
+        self.assertIn("1 menu uses buttons now.", done)
+        self.assertIn("**Lost:** Its message was deleted", done)
+        self.assertIn("**Long:** The menu's text is", done)
+        self.assertEqual([*cog.state["menus"]], ["5", "8", "9"])
+        # A second click does nothing.
+        await buttons(asked)["Switch All To Buttons"].callback(self.click())
+        gone.edit.assert_awaited_once()
+
+    async def test_switching_drops_the_letters_and_keeps_the_colours(self):
+        emotes = {str(role_id(1)): chr(0x1F1E6), str(role_id(2)): "🔥"}
+        menu = Roles._as_buttons(self.menu(1, 2, role_emojis=emotes))
+        self.assertEqual(menu["role_emojis"], {str(role_id(2)): "🔥"})
+        plain = Roles._menu_views(menu, self.guild)[0]
+        self.assertNotIn("<@&", texts(plain))
+        self.made[role_id(1)]._colour = 0xFF0000
+        coloured = Roles._menu_views(menu, self.guild)[0]
+        self.assertIn(f"<@&{role_id(1)}> <@&{role_id(2)}>", texts(coloured))
+
+    async def test_a_role_the_bot_cannot_give_for_now_keeps_its_button(self):
+        cog = self.cog({"5": self.menu(1, 2, buttons=True)})
+        self.guild.me.top_role = self.made[role_id(2)]
+        self.assertIsNone(await cog._push_menu(self.guild, 5, cog.state["menus"]["5"]))
+        self.assertEqual([*buttons(self.message.shown["view"])], ["role1", "role2"])
+        reply, member = await self.tap(cog, 2)
+        self.assertIn("can't give that role right now", reply)
+        member.add_roles.assert_not_awaited()
+
+    async def test_an_old_menu_can_still_be_edited(self):
+        cog = self.cog({"5": self.menu(1)})
+        editor = Roles.MenuEditorView(cog, self.guild, cog.state["menus"]["5"], 5)
+        modal = (await self.press(editor, "Edit")).response.send_modal.call_args.args[0]
+        self.assertIsNone(modal.channel_input)
+        self.assertEqual(modal.roles_input.max_values, 20)
+        after = self.shown(await self.submit(
+            modal, title_input="Colors", intro_input="",
+            roles_input=[self.made[role_id(1)], self.made[role_id(3)]],
+        ))
+        self.assertIn("Saved.", texts(after))
+        self.assertEqual(self.message.shown["embed"].title, "Colors")
+        self.assertEqual(len(self.message.reactions), 2)
+        self.assertNotIn("buttons", cog.state["menus"]["5"])
+
+        # Two roles can't share a reaction.
+        modal = (await self.press(after, "Change Emotes")).response.send_modal.call_args.args[0]
+        used = cog.state["menus"]["5"]["role_emojis"][str(role_id(1))]
+        after = self.shown(await self.submit(
+            modal, role_input=[str(role_id(3))], picker=[], typed=used
+        ))
+        self.assertIn("already used", texts(after))
+
+    async def test_emotes_of_a_button_menu(self):
+        gone = {str(role_id(1)): "<:gone:700000000000000012>"}
+        cog = self.cog({"5": self.menu(1, 2, buttons=True, role_emojis=gone)})
+        editor = Roles.MenuEditorView(cog, self.guild, cog.state["menus"]["5"], 5)
+        self.assertIsNone(buttons(editor)["role1"].emoji)
+        for typed, picker, saved in (
+            ("🔥", [], "🔥"), ("", [f"<:here:{HERE}>"], f"<:here:{HERE}>"), ("", [], None),
+            ("words", [], None),
+        ):
+            with self.subTest(typed=typed, picker=picker):
+                opened = await self.press(editor, "Change Emotes")
+                editor = self.shown(await self.submit(
+                    opened.response.send_modal.call_args.args[0],
+                    role_input=[str(role_id(2))], picker=picker, typed=typed,
+                ))
+                emotes = cog.state["menus"]["5"]["role_emojis"]
+                self.assertEqual(emotes.get(str(role_id(2))), saved)
+        self.assertIn("isn't a single emote", texts(editor))
+
+    async def test_nothing_is_saved_when_discord_refuses_a_change(self):
+        cog = self.cog({"5": self.menu(1, buttons=True)})
+        editor = Roles.MenuEditorView(cog, self.guild, cog.state["menus"]["5"], 5)
+        refused = discord.HTTPException(SimpleNamespace(status=400, reason=""), "Invalid emoji")
+        self.message.edit = mock.AsyncMock(side_effect=refused)
+        interaction = self.click()
+        await editor.apply(interaction, "Saved.", self.menu(1, 2, buttons=True))
+        self.assertIn("Discord refused that", texts(self.shown(interaction)))
+        self.assertEqual(len(cog.state["menus"]["5"]["role_ids"]), 1)
+
+        # The same for a draft, where the preview is what Discord refuses.
+        draft = Roles.MenuEditorView(cog, self.guild, self.menu(1, buttons=True))
+        interaction = self.click()
+        interaction.edit_original_response.side_effect = [refused, None]
+        await draft.apply(interaction, "Saved.", self.menu(1, 2, buttons=True))
+        self.assertIn("Discord refused that", texts(self.shown(interaction)))
+        self.assertNotIn("role2", buttons(self.shown(interaction)))
+
+    async def test_the_largest_menu_fits_everywhere(self):
+        numbers = range(1, Roles.MAX_MENU_ROLES + 1)
+        for number in numbers:
+            self.made[role_id(number)]._colour = 0xFF0000
+        for with_buttons in (True, False):
+            menu = self.menu(
+                *numbers, title="t" * 256, description="d" * 3140, buttons=with_buttons
+            )
+            self.assertIsNone(Roles._menu_problem(menu, self.guild))
+            for message_id in (None, 5):
+                view = Roles.MenuEditorView(self.cog(), self.guild, menu, message_id, "n" * 5000)
+                self.assert_fits_discord(view)
+        menu["buttons"] = True
+        posted = Roles._menu_views(menu, self.guild)
+        self.assertEqual([len(buttons(view)) for view in posted], [18, 2])
+        for view in posted:
+            self.assert_fits_discord(view)
+            self.assertTrue(view.is_persistent())
+            # One role per line.
+            self.assertTrue(all(
+                len(row.children) == 1 for row in view.walk_children()
+                if isinstance(row, discord.ui.ActionRow)
+            ))
+        cog = self.cog({str(number): menu for number in range(1, 40)})
+        cog._set_auto_roles(9, [role_id(number) for number in range(1, 31)])
+        self.assert_fits_discord(Roles.OverviewView(cog, self.guild, "n" * 5000))
+
+    async def test_a_deleted_or_renamed_role_updates_the_buttons(self):
+        cog = self.cog({"5": self.menu(1, 2, buttons=True)})
+        old = self.made[role_id(1)]
+        self.made[role_id(1)] = discord.Role(guild=self.guild, state=None, data={
+            "id": role_id(1), "name": "Crimson", "position": 1, "permissions": "0",
+        })
+        await cog.on_guild_role_update(old, self.made[role_id(1)])
+        self.assertIn("Crimson", buttons(self.message.shown["view"]))
+        await cog.on_guild_role_delete(self.made.pop(role_id(1)))
+        self.assertEqual([*buttons(self.message.shown["view"])], ["role2"])
+        self.assertEqual(self.cog().state["menus"]["5"]["role_ids"], [role_id(2)])
+
+    async def test_deleting_a_menu_asks_first(self):
+        cog = self.cog({"5": self.menu(1, buttons=True)})
+        editor = Roles.MenuEditorView(cog, self.guild, cog.state["menus"]["5"], 5)
+        asked = self.shown(await self.press(editor, "Delete Menu"))
+        self.assertFalse(self.message.deleted)
+        after = self.shown(await self.press(asked, "Delete Menu"))
+        self.assertTrue(self.message.deleted)
+        self.assertIn("None yet.", texts(after))
+        # An editor that was still open goes back to the list.
+        interaction = self.click()
+        self.assertFalse(await editor.interaction_check(interaction))
+        self.assertIn("That menu was deleted.", texts(self.shown(interaction)))
+
+    async def test_auto_roles_are_set_in_one_pop_up(self):
+        cog = self.cog({})
+        cog._set_auto_roles(9, [role_id(1), role_id(2), role_id(99)])
+        view = Roles.OverviewView(cog, self.guild)
+        self.assertIn("a deleted role ⚠️", texts(view))
+        modal = (await self.press(view, "Change Auto-Roles")).response.send_modal.call_args.args[0]
+        after = self.shown(await self.submit(
+            modal, roles_input=[self.made[role_id(number)] for number in (2, 3, 31)]
+        ))
+        self.assertEqual(self.cog()._auto_roles(9), [role_id(2), role_id(3)])
+        self.assertIn("**Skipped:**", texts(after))
+        modal = (await self.press(after, "Change Auto-Roles")).response.send_modal.call_args.args[0]
+        after = self.shown(await self.submit(modal, roles_input=[]))
+        self.assertIn("New members get no roles.", texts(after))
+
+    async def test_only_admins_can_open_or_keep_using_the_panel(self):
+        cog = self.cog({"5": self.menu(1, buttons=True)})
+        self.assertFalse(await cog.interaction_check(self.click(admin=False)))
+        self.assertTrue(await cog.interaction_check(self.click()))
+        self.assertEqual([command.name for command in cog.walk_app_commands()], ["roles"])
+        for view in (
+            Roles.OverviewView(cog, self.guild),
+            Roles.MenuEditorView(cog, self.guild, cog.state["menus"]["5"], 5),
+            Roles.AutoRolesModal(Roles.OverviewView(cog, self.guild), self.guild),
+        ):
+            self.assertFalse(await view.interaction_check(self.click(admin=False)))
 
 
 if __name__ == "__main__":
