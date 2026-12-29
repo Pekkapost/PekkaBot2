@@ -102,7 +102,7 @@ MAX_LISTED_MENUS = 10
 # Discord's cap on what an admin types into the pop-up is higher, but expanding
 # `:emote:` shortcodes can grow the text a lot, so it's checked again when saving.
 MAX_MENU_INTRO_LEN = 750
-# Discord allows 4000 characters per message, and the role names and footer need room.
+# Discord allows 4000 characters per message, and the footer needs room.
 MAX_MENU_TEXT_LEN = 3400
 # The editor shows the menu and a notice in one message, so it cuts long texts.
 MAX_PREVIEW_TEXT_LEN = 2400
@@ -411,12 +411,8 @@ def _menu_box(
         )
     if menu["description"]:
         text += f"\n{menu['description']}"
-    text = text[:max_text]
-    if any(role.colour.value for role in roles):
-        # Button text is always grey, so this is where members see the colours.
-        text += "\n" + " ".join(role.mention for role in roles)
     return discord.ui.Container(
-        discord.ui.TextDisplay(text),
+        discord.ui.TextDisplay(text[:max_text]),
         *(_role_row(role, menu, guild) for role in roles[:max_roles]),
         discord.ui.TextDisplay(f"-# {BUTTON_FOOTER}"),
         accent_colour=EMBED_COLOUR,
@@ -1222,8 +1218,8 @@ class Roles(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_role_update(self, before: discord.Role, after: discord.Role) -> None:
-        # A button shows the name as text, unlike a mention. The first colour adds a line.
-        if before.name != after.name or before.colour != after.colour:
+        # A button shows the name as text, unlike a mention.
+        if before.name != after.name:
             await self._redraw_buttons(after.guild, [
                 message_id for message_id, menu in self._guild_menus(after.guild.id)
                 if after.id in menu["role_ids"]

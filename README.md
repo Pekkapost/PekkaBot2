@@ -155,8 +155,6 @@ A menu has one button per line, each with the role's emote and name:
 >
 > *Tap to get a role. Tap again to drop it.*
 
-If any role has a colour, a line above the buttons names the roles in their colours, because Discord always shows button text in grey.
-
 Every tap gets a private reply, like *You now have @Red. Tap it again to drop it.*, also when the bot can't give the role. Menus that still use reactions keep working as before: reacting gives the role, and removing the reaction drops it.
 
 **Change Emotes** has a dropdown of this server's emotes, so you don't need to remember names, and a box for any of Discord's built-in emoji: type its name like `:fire:` or paste it like 🔥. Roles on buttons can also go without an emote. In a menu with reactions, every role needs its own. Discord checks it's a real emoji before it's saved. The intro text can include emotes by name the same way (`:pepehappy:`, `:fire:`). If a server emote and a built-in emoji share a name, the server emote wins.

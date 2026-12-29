@@ -763,15 +763,13 @@ class RolesTest(TemporaryData, unittest.IsolatedAsyncioTestCase):
         await buttons(asked)["Switch All To Buttons"].callback(self.click())
         gone.edit.assert_awaited_once()
 
-    async def test_switching_drops_the_letters_and_keeps_the_colours(self):
+    async def test_switching_drops_the_letters_and_lists_no_roles(self):
         emotes = {str(role_id(1)): chr(0x1F1E6), str(role_id(2)): "🔥"}
         menu = Roles._as_buttons(self.menu(1, 2, role_emojis=emotes))
         self.assertEqual(menu["role_emojis"], {str(role_id(2)): "🔥"})
-        plain = Roles._menu_views(menu, self.guild)[0]
-        self.assertNotIn("<@&", texts(plain))
+        # Not even for a coloured role: the buttons already name them.
         self.made[role_id(1)]._colour = 0xFF0000
-        coloured = Roles._menu_views(menu, self.guild)[0]
-        self.assertIn(f"<@&{role_id(1)}> <@&{role_id(2)}>", texts(coloured))
+        self.assertNotIn("<@&", texts(Roles._menu_views(menu, self.guild)[0]))
 
     async def test_a_role_the_bot_cannot_give_for_now_keeps_its_button(self):
         cog = self.cog({"5": self.menu(1, 2, buttons=True)})
