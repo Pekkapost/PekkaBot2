@@ -50,7 +50,6 @@ import asyncio
 import logging
 import re
 from collections import Counter
-from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import NamedTuple, TypedDict
 from zoneinfo import ZoneInfo
@@ -59,6 +58,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs._panel import PanelButton
 from cogs._storage import load_json, save_json
 
 # Optional, so configs without it (and the tests, which have no config) keep working.
@@ -596,23 +596,6 @@ class RevealView(discord.ui.LayoutView):
 # ---------------------------------------------------------------------------
 # Admin panel (/quiz)
 # ---------------------------------------------------------------------------
-
-class PanelButton(discord.ui.Button):
-    """A button that runs `action` when it's clicked."""
-
-    def __init__(
-        self,
-        label: str,
-        action: Callable[[discord.Interaction], Awaitable[None]],
-        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
-        disabled: bool = False,
-    ):
-        super().__init__(label=label, style=style, disabled=disabled)
-        self.action = action
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        await self.action(interaction)
-
 
 class QuestionSelect(discord.ui.Select):
     """The dropdown that opens one of the questions on this page of the panel."""
