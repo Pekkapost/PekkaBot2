@@ -226,4 +226,4 @@ All answers are kept in `data/Quiz.json`. To cancel a question, delete its messa
 
 - **@Pekkapost** — Bot Creator
 
-Forked from the original [Narmaya Bot](https://github.com/Pekkapost/Narmaya-Bot) framework.
+Forked from the original [Narmaya Bot](https://github.com/Pekkapost/NarmayaBot) framework.
